@@ -1,52 +1,231 @@
-// Eurotour · офлайн-режим
-const V='eurotour-shell-v13',RT='tiles-rt',PRE='tiles-pre',MAX=7500;
-const SHELL=['./','./index.html','./manifest.webmanifest','./favicon.ico','./icon-32.png','./icon-192.png','./icon-512.png','./icon-180.png'];
-self.addEventListener('install',e=>{e.waitUntil(caches.open(V).then(c=>c.addAll(SHELL)).then(()=>self.skipWaiting()))});
-self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>(k.startsWith('alps-shell')||k.startsWith('eurotour-shell'))&&k!==V).map(k=>caches.delete(k)))).then(()=>self.clients.claim()))});
-const tileKey=u=>{
-  const h=u.hostname;
-  if(/arcgisonline\.com$/.test(h)){const m=u.pathname.match(/\/tile\/(\d+)\/(\d+)\/(\d+)/);const st=/Imagery/.test(u.pathname)?'sat':/Topo/.test(u.pathname)?'etopo':'esri';return m?{st,z:m[1],x:m[3],y:m[2],id:`https://t.local/${st}/${m[1]}/${m[3]}/${m[2]}`}:null}
-  let st=null;
-  if(/tile\.opentopomap\.org$/.test(h))st='topo';
-  else if(/tile\.openstreetmap\.fr$/.test(h))st='osmfr';
-  else if(/(^|\.)tile\.openstreetmap\.org$/.test(h))st='osm';
-  if(!st)return null;
-  const m=u.pathname.match(/\/(\d+)\/(\d+)\/(\d+)(?:@2x)?\.png$/);
-  return m?{st,z:m[1],x:m[2],y:m[3],id:`https://t.local/${st}/${m[1]}/${m[2]}/${m[3]}`}:null;
+// Eurotour · офлайн-режим (atomic shell v14 + strict cache-first tiles)
+const V = 'eurotour-shell-v14';
+const PRE = 'tiles-pre';
+const RT = 'tiles-rt';
+const MAX_RT = 1500;
+const NAV_TIMEOUT_MS = 1500;
+
+const SHELL = [
+  './',
+  './index.html',
+  './manifest.webmanifest',
+  './favicon.ico',
+  './icon-32.png',
+  './icon-180.png',
+  './icon-192.png',
+  './icon-512.png',
+  './vendor/leaflet.min.js',
+  './vendor/leaflet.min.css',
+  './fonts/onest-cyrillic.woff2',
+  './fonts/onest-latin-ext.woff2',
+  './fonts/onest-latin.woff2',
+  './css/tokens.css',
+  './css/layout.css',
+  './css/components.css',
+  './css/map.css',
+  './js/main.js',
+  './js/state.js',
+  './js/data.js',
+  './js/geo.js',
+  './js/icons.js',
+  './js/map.js',
+  './js/declutter.js',
+  './js/ui-cards.js',
+  './js/ui-sheet.js',
+  './js/weather.js',
+  './js/gps.js',
+  './js/offline.js',
+  './data/itinerary.json',
+  './data/routes.json',
+  './data/places-extra.json',
+  './data/viewpoints.json',
+  './data/guide.json',
+  './data/basemap.json',
+];
+
+const SHELL_URLS = new Set(SHELL.map(p => new URL(p, self.location.href).href));
+
+self.addEventListener('install', e => {
+  e.waitUntil((async () => {
+    const c = await caches.open(V);
+    await Promise.all(SHELL.map(async p => {
+      const req = new Request(p, { cache: 'reload' });
+      const res = await fetch(req);
+      if (!res.ok) throw new Error(`Precache failed (${res.status}): ${p}`);
+      const clean = res.redirected
+        ? new Response(await res.blob(), {
+            status: res.status,
+            statusText: res.statusText,
+            headers: res.headers,
+          })
+        : res;
+      await c.put(p, clean);
+    }));
+    await self.skipWaiting();
+  })());
+});
+
+self.addEventListener('activate', e => {
+  e.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(
+      keys
+        .filter(k => (k.startsWith('eurotour-shell') || k.startsWith('alps-')) && k !== V)
+        .map(k => caches.delete(k))
+    );
+    await self.clients.claim();
+  })());
+});
+
+self.addEventListener('message', e => {
+  if (e.data && e.data.type === 'SKIP_WAITING') self.skipWaiting();
+});
+
+const tileKey = u => {
+  const h = u.hostname;
+  if (/arcgisonline\.com$/.test(h)) {
+    const m = u.pathname.match(/\/tile\/(\d+)\/(\d+)\/(\d+)/);
+    const st = /Imagery/.test(u.pathname) ? 'sat' : /Topo/.test(u.pathname) ? 'etopo' : 'esri';
+    return m ? { st, z: m[1], x: m[3], y: m[2], id: `https://t.local/${st}/${m[1]}/${m[3]}/${m[2]}` } : null;
+  }
+  let st = null;
+  if (/tile\.opentopomap\.org$/.test(h)) st = 'topo';
+  else if (/tile\.openstreetmap\.fr$/.test(h)) st = 'osmfr';
+  else if (/(^|\.)tile\.openstreetmap\.org$/.test(h)) st = 'osm';
+  if (!st) return null;
+  const m = u.pathname.match(/\/(\d+)\/(\d+)\/(\d+)(?:@2x)?\.png$/);
+  return m ? { st, z: m[1], x: m[2], y: m[3], id: `https://t.local/${st}/${m[1]}/${m[2]}/${m[3]}` } : null;
 };
-let puts=0;
-async function trim(){const c=await caches.open(RT),ks=await c.keys();if(ks.length>MAX)for(const k of ks.slice(0,ks.length-MAX))await c.delete(k)}
-async function tile(e,k){
-  const [pre,rt]=await Promise.all([caches.open(PRE),caches.open(RT)]);
-  const inPre=await pre.match(k.id),hit=inPre||await rt.match(k.id);
-  const net=fetch(e.request).then(async r=>{
-    if(r.ok){
-      const b=await r.clone().blob();
-      await (inPre?pre:rt).put(k.id,new Response(b,{headers:{'content-type':b.type||'image/png','x-size':String(b.size)}}));
-      if(!inPre&&++puts%50===0)trim();
+
+let lastTrim = 0;
+let trimming = null;
+
+function trimRuntimeTiles() {
+  const now = Date.now();
+  if (trimming || now - lastTrim < 60000) return Promise.resolve();
+  lastTrim = now;
+  trimming = (async () => {
+    try {
+      const c = await caches.open(RT);
+      const ks = await c.keys();
+      if (ks.length > MAX_RT) {
+        const excess = ks.length - MAX_RT;
+        await Promise.all(ks.slice(0, excess).map(req => c.delete(req)));
+      }
+    } catch (_) {
+      // Best-effort cache maintenance
+    } finally {
+      trimming = null;
     }
-    return r;
-  }).catch(()=>null);
-  if(hit){e.waitUntil(net);return hit}
-  const r=await net;if(r)return r;
-  const alt=['osm','osmfr','etopo','topo','sat','esri'].filter(s=>s!==k.st);
-  for(const s of alt){const id=`https://t.local/${s}/${k.z}/${k.x}/${k.y}`;const h=await pre.match(id)||await rt.match(id);if(h)return h}
+  })();
+  return trimming;
+}
+
+async function handleTile(e, k) {
+  const [pre, rt] = await Promise.all([caches.open(PRE), caches.open(RT)]);
+  // Strict cache-first: return immediately with zero background refetch.
+  const hit = (await pre.match(k.id)) || (await rt.match(k.id));
+  if (hit) return hit;
+
+  try {
+    const res = await fetch(e.request);
+    if (res && res.ok) {
+      const clone = res.clone();
+      e.waitUntil((async () => {
+        try {
+          const b = await clone.blob();
+          if (b.size > 0) {
+            await rt.put(k.id, new Response(b, {
+              headers: {
+                'content-type': b.type || 'image/png',
+                'x-size': String(b.size),
+              },
+            }));
+            if (Math.random() < 0.05 || (lastTrim === 0 && Math.random() < 0.15)) {
+              await trimRuntimeTiles();
+            }
+          }
+        } catch (_) {}
+      })());
+      return res;
+    }
+  } catch (_) {}
+
+  // Offline / upstream error: try alternate cached tile providers before failing.
+  const alt = ['osm', 'osmfr', 'etopo', 'topo', 'sat', 'esri'].filter(s => s !== k.st);
+  for (const s of alt) {
+    const id = `https://t.local/${s}/${k.z}/${k.x}/${k.y}`;
+    const h = (await pre.match(id)) || (await rt.match(id));
+    if (h) return h;
+  }
   return Response.error();
 }
-async function shell(e){
-  const c=await caches.open(V);
-  if(e.request.mode==='navigate'){
-    try{const r=await Promise.race([fetch(e.request),new Promise((_,j)=>setTimeout(()=>j(0),4000))]);if(r&&r.ok){c.put('./index.html',r.clone());return r}}catch(x){}
-    return await c.match('./index.html')||await c.match('./')||Response.error();
+
+async function fetchWithTimeout(url, ms) {
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const tid = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
+  try {
+    return await fetch(url, ctrl ? { signal: ctrl.signal, credentials: 'same-origin' } : { credentials: 'same-origin' });
+  } finally {
+    if (tid !== null) clearTimeout(tid);
   }
-  const hit=await c.match(e.request,{ignoreSearch:true});
-  const net=fetch(e.request).then(r=>{if(r.ok)c.put(e.request,r.clone());return r}).catch(()=>null);
-  if(hit){e.waitUntil(net);return hit}
-  return await net||Response.error();
 }
-self.addEventListener('fetch',e=>{
-  const q=e.request;if(q.method!=='GET'||q.cache==='no-store')return;
-  const u=new URL(q.url);
-  const k=tileKey(u);if(k){e.respondWith(tile(e,k));return}
-  if(u.origin===self.location.origin)e.respondWith(shell(e));
+
+async function handleShell(e, u) {
+  const c = await caches.open(V);
+  const canonical = u.origin + u.pathname;
+
+  // Precached app shell assets: strict cache-first from active versioned cache V
+  // (guarantees atomic HTML/CSS/JS/JSON matching & instant offline/lie-fi startup).
+  if (SHELL_URLS.has(canonical)) {
+    const hit = (await c.match(canonical))
+      || (await c.match(e.request, { ignoreSearch: true }))
+      || (e.request.mode === 'navigate' ? ((await c.match('./index.html')) || (await c.match('./'))) : null);
+    if (hit) return hit;
+
+    try {
+      const res = await fetchWithTimeout(e.request.url, NAV_TIMEOUT_MS);
+      if (res && res.ok) {
+        const clean = res.clone();
+        e.waitUntil(c.put(canonical, clean));
+        return res;
+      }
+    } catch (_) {}
+    if (e.request.mode === 'navigate') {
+      return (await c.match('./index.html')) || (await c.match('./')) || Response.error();
+    }
+    return Response.error();
+  }
+
+  // Non-precached navigation fallback: short 1.5s network timeout -> cached index.html.
+  if (e.request.mode === 'navigate') {
+    try {
+      const res = await fetchWithTimeout(e.request.url, NAV_TIMEOUT_MS);
+      if (res && res.ok) return res;
+    } catch (_) {}
+    return (await c.match('./index.html')) || (await c.match('./')) || Response.error();
+  }
+
+  const hit = await c.match(e.request, { ignoreSearch: true });
+  if (hit) return hit;
+  try {
+    return await fetch(e.request);
+  } catch (_) {
+    return Response.error();
+  }
+}
+
+self.addEventListener('fetch', e => {
+  const q = e.request;
+  if (q.method !== 'GET' || q.cache === 'no-store') return;
+  const u = new URL(q.url);
+  const k = tileKey(u);
+  if (k) {
+    e.respondWith(handleTile(e, k));
+    return;
+  }
+  if (u.origin === self.location.origin) {
+    if (u.pathname.endsWith('/sw.js')) return;
+    e.respondWith(handleShell(e, u));
+  }
 });

@@ -14,6 +14,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Проверить проект (validate.py + JS syntax)
+        run: |
+          set -e
+          python3 scripts/validate.py
+          node --check sw.js
+          TMP_ESM="$(mktemp -d)"
+          trap 'rm -rf "$TMP_ESM"' EXIT
+          for f in js/*.js; do
+            m="$TMP_ESM/$(basename "$f" .js).mjs"
+            cp "$f" "$m"
+            node --check "$m" || { echo "::error::JS syntax error in $f"; exit 1; }
+          done
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -51,11 +64,12 @@ jobs:
         run: |
           set -e
           if [ ! -f index.html ]; then echo "::error::Не нашёл index.html"; ls -la; exit 1; fi
-          mkdir -p _site && cp index.html sw.js manifest.webmanifest favicon.ico icon-*.png _site/
+          mkdir -p _site
+          cp -r index.html sw.js manifest.webmanifest favicon.ico icon-*.png css js data vendor fonts _site/
 
           A=android/app/src/main
           mkdir -p $A/java/eu/route/alps $A/assets/www $A/res/values $A/res/values-night $A/res/mipmap-xxxhdpi $A/res/mipmap-anydpi-v26
-          cp index.html sw.js manifest.webmanifest favicon.ico icon-*.png $A/assets/www/
+          cp -r index.html sw.js manifest.webmanifest favicon.ico icon-*.png css js data vendor fonts "$A/assets/www/"
           cp icon-512.png $A/res/mipmap-xxxhdpi/ic_launcher.png
           cp icon-512.png $A/res/mipmap-xxxhdpi/ic_launcher_bg.png
           cat > $A/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF'
@@ -249,6 +263,7 @@ jobs:
                   if (p.endsWith(".webmanifest")) return "application/manifest+json";
                   if (p.endsWith(".json")) return "application/json";
                   if (p.endsWith(".css")) return "text/css";
+                  if (p.endsWith(".woff2")) return "font/woff2";
                   if (p.endsWith(".png")) return "image/png";
                   if (p.endsWith(".ico")) return "image/x-icon";
                   if (p.endsWith(".svg")) return "image/svg+xml";
@@ -272,7 +287,32 @@ jobs:
               }
 
               static final int MAX_TILES = 7500;
+              static final String[] TILE_PROVIDERS = { "osm", "osmfr", "etopo", "topo", "sat", "esri" };
               static final java.util.concurrent.atomic.AtomicInteger tileWrites = new java.util.concurrent.atomic.AtomicInteger(0);
+
+              static String tileMime(String provider, byte[] data) {
+                  if (data != null && data.length >= 2 && (data[0] & 0xFF) == 0xFF && (data[1] & 0xFF) == 0xD8) {
+                      return "image/jpeg";
+                  }
+                  if ("sat".equals(provider) || "etopo".equals(provider) || "esri".equals(provider)) {
+                      return "image/jpeg";
+                  }
+                  return "image/png";
+              }
+
+              WebResourceResponse cachedTileFallback(String requestedSt, String z, String x, String y, Map<String, String> cors) {
+                  for (String alt : TILE_PROVIDERS) {
+                      if (alt.equals(requestedSt)) continue;
+                      File af = new File(tileDir, alt + "/" + z + "/" + x + "/" + y + ".tile");
+                      if (af.exists() && af.length() > 100) {
+                          try (FileInputStream fis = new FileInputStream(af)) {
+                              byte[] bytes = readAll(fis);
+                              return new WebResourceResponse(tileMime(alt, bytes), null, 200, "OK", cors, new ByteArrayInputStream(bytes));
+                          } catch (IOException ignored) {}
+                      }
+                  }
+                  return null;
+              }
 
               void trimTilesAsync() {
                   new Thread(() -> {
@@ -322,7 +362,8 @@ jobs:
                   File f = new File(tileDir, st + "/" + z + "/" + x + "/" + y + ".tile");
                   if (f.exists() && f.length() > 100) {
                       try (FileInputStream fis = new FileInputStream(f)) {
-                          return new WebResourceResponse(contentType, null, 200, "OK", cors, new ByteArrayInputStream(readAll(fis)));
+                          byte[] bytes = readAll(fis);
+                          return new WebResourceResponse(tileMime(st, bytes), null, 200, "OK", cors, new ByteArrayInputStream(bytes));
                       } catch (IOException ignored) {}
                   }
                   HttpURLConnection c = null;
@@ -348,8 +389,12 @@ jobs:
                           }
                           return new WebResourceResponse(ct, null, 200, "OK", cors, new ByteArrayInputStream(bytes));
                       }
+                      WebResourceResponse fb = cachedTileFallback(st, z, x, y, cors);
+                      if (fb != null) return fb;
                       return new WebResourceResponse("image/png", null, code, "ERR", cors, new ByteArrayInputStream(new byte[0]));
                   } catch (Exception e) {
+                      WebResourceResponse fb = cachedTileFallback(st, z, x, y, cors);
+                      if (fb != null) return fb;
                       return new WebResourceResponse("image/png", null, 504, "Offline", cors, new ByteArrayInputStream(new byte[0]));
                   } finally {
                       if (c != null) c.disconnect();
@@ -477,14 +522,8 @@ jobs:
               @Override
               public void onBackPressed() {
                   wv.evaluateJavascript(
-                      "(function(){try{" +
-                      "if(document.querySelector('#sheet.on')){closeSheet();return 1}" +
-                      "if(document.querySelector('#pop.on')){closePop();return 1}" +
-                      "if(typeof DAY!=='undefined'&&DAY){exitDay(DAYPLAN[DAY].b+1);return 1}" +
-                      "if(typeof LEGM!=='undefined'&&LEGM){exitLeg(Math.min(LEGM,B.length));return 1}" +
-                      "if(typeof cur!=='undefined'&&cur>0){goCard(0);return 1}" +
-                      "}catch(e){}return 0})()",
-                      v -> { if (!"1".equals(v)) finish(); });
+                      "(function(){try{return window.EurotourBack ? window.EurotourBack() : 0}catch(e){return 0}})()",
+                      v -> { if (!"1".equals(v) && !"true".equals(v)) finish(); });
               }
 
               @Override

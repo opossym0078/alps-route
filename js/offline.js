@@ -1,0 +1,313 @@
+// Eurotour · Service Worker registration, A2HS prompt & lazy offline tile pre-cache
+
+import { S, lsGet, lsSet, showToast } from './state.js';
+import { rtSegs, daySegs } from './geo.js';
+import { D } from './data.js';
+
+const SWOK =
+  'serviceWorker' in navigator &&
+  location.protocol === 'https:' &&
+  window.top === window;
+
+const TKEY = (st, z, x, y) => `https://t.local/${st}/${z}/${x}/${y}`;
+const STATIC_ESTIMATE_MB = 43;
+
+let LIST = null;
+let RUN = false;
+let done = 0;
+let bytes = 0;
+let fail = 0;
+
+const isNativeApp = () => !!window.EurotourApp || /EurotourApp/.test(navigator.userAgent);
+
+const mb = b =>
+  b >= 1048576
+    ? (b / 1048576).toFixed(b >= 1e8 ? 0 : 1).replace('.', ',') + ' МБ'
+    : Math.max(1, Math.round(b / 1024)) + ' КБ';
+
+// Computed lazily ONLY when user taps the offline download button
+function tileList() {
+  if (LIST) return LIST;
+  const set = new Set();
+  const add = (z, x, y) => set.add(z + '/' + x + '/' + y);
+  const tx = (lo, z) => Math.floor(((lo + 180) / 360) * 2 ** z);
+  const ty = (la, z) => {
+    const s = Math.sin((la * Math.PI) / 180);
+    return Math.floor((0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * 2 ** z);
+  };
+  const box = (la, lo, km, z) => {
+    const dl = km / 111;
+    const dn = km / (111 * Math.cos((la * Math.PI) / 180));
+    for (let x = tx(lo - dn, z); x <= tx(lo + dn, z); x++) {
+      for (let y = ty(la + dl, z); y <= ty(la - dl, z); y++) add(z, x, y);
+    }
+  };
+
+  const lines = [
+    ...D.B.flatMap(b => rtSegs(b.route).map(sg => sg.p)),
+    ...Object.values(D.DAYR || {}).flatMap(r => daySegs(r).map(sg => sg.p))
+  ].filter(l => l && l.length);
+
+  let a0 = 90;
+  let a1 = -90;
+  let o0 = 180;
+  let o1 = -180;
+  lines.forEach(l =>
+    l.forEach(p => {
+      if (p[0] < a0) a0 = p[0];
+      if (p[0] > a1) a1 = p[0];
+      if (p[1] < o0) o0 = p[1];
+      if (p[1] > o1) o1 = p[1];
+    })
+  );
+  a0 -= 0.2;
+  a1 += 0.2;
+  o0 -= 0.2;
+  o1 += 0.2;
+
+  for (let z = 5; z <= 8; z++) {
+    for (let x = tx(o0, z); x <= tx(o1, z); x++) {
+      for (let y = ty(a1, z); y <= ty(a0, z); y++) add(z, x, y);
+    }
+  }
+  lines.forEach(l =>
+    l.forEach((p, i) => {
+      if (i % 6 === 0 || i === l.length - 1) {
+        box(p[0], p[1], 22, 9);
+        box(p[0], p[1], 12, 10);
+        box(p[0], p[1], 6, 11);
+      }
+    })
+  );
+  lines.forEach(l =>
+    l.forEach((p, i) => {
+      if (i % 4 === 0 || i === l.length - 1) box(p[0], p[1], 2.2, 12);
+    })
+  );
+  const pts = [
+    ...D.B.map(b => b.ll),
+    ...D.B.flatMap(b => b.all.map(s => [s[1], s[2]]))
+  ];
+  pts.forEach(p => {
+    box(p[0], p[1], 2.2, 13);
+    box(p[0], p[1], 1.0, 14);
+    box(p[0], p[1], 0.6, 15);
+  });
+  return (LIST = [...set]);
+}
+
+export function updOff() {
+  const el = document.getElementById('offb');
+  if (!el) return;
+  const sp = el.querySelector('span');
+  const em = el.querySelector('em');
+  let sv = null;
+  try {
+    sv = JSON.parse(lsGet('eurotour_off_v3', 'alps_off_v3') || 'null');
+  } catch (e) {}
+
+  el.classList.remove('done');
+  if (RUN) {
+    const n = (LIST && LIST.length) || 1;
+    el.style.setProperty('--p', ((done / n) * 100).toFixed(1) + '%');
+    if (sp) sp.textContent = `Сохраняю… ${Math.floor((done / n) * 100)}%`;
+    if (em) em.textContent = mb(bytes);
+    return;
+  }
+
+  el.style.setProperty('--p', sv && sv.full ? '0%' : sv && sv.n ? ((sv.done / sv.n) * 100).toFixed(1) + '%' : '0%');
+  if (sv && sv.full) {
+    el.classList.add('done');
+    if (sp) sp.textContent = '✓ Карта сохранена';
+    if (em) em.textContent = `${mb(sv.b)}${sv.fail ? ` · ${sv.fail} ошиб.` : ''}`;
+  } else if (sv && sv.n) {
+    if (sp) sp.textContent = 'Пауза · продолжить сохранение';
+    if (em) em.textContent = `${Math.floor((sv.done / sv.n) * 100)}%`;
+  } else {
+    if (sp) sp.textContent = 'Сохранить карту для офлайна';
+    const estMb = LIST ? Math.round((LIST.length * 18) / 1024) : STATIC_ESTIMATE_MB;
+    if (em) em.textContent = `~${estMb} МБ`;
+  }
+}
+
+export async function offToggle() {
+  if (RUN) {
+    RUN = false;
+    return;
+  }
+  const native = isNativeApp();
+  if (!native && (!SWOK || !('caches' in window))) {
+    showToast(
+      window.top !== window
+        ? 'Офлайн-сохранение работает на опубликованном сайте, не в предпросмотре'
+        : 'Офлайн-режим работает только на https-версии сайта',
+      4000
+    );
+    return;
+  }
+  if (!navigator.onLine) {
+    showToast('Нет сети — сохраните карту, когда появится интернет', 4000);
+    return;
+  }
+  if (navigator.storage && navigator.storage.persist) {
+    navigator.storage.persist().catch(() => {});
+  }
+
+  const L = tileList();
+  // Inside Android EurotourApp, MainActivity.handleTile() already persists tiles
+  // to native files/tiles/, so avoid redundant JS CacheStorage writes.
+  const c = native ? null : await caches.open('tiles-pre');
+  const t = S.curTile ? S.curTile() : { url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', st: 'osm', sd: 'abc' };
+
+  RUN = true;
+  done = 0;
+  bytes = 0;
+  fail = 0;
+  let i = 0;
+  updOff();
+
+  const sd = t.sd || 'abc';
+  const tileUrl = (z, x, y, n) =>
+    t.url
+      .replace('{s}', sd[n % sd.length])
+      .replace('{r}', '')
+      .replace('{z}', z)
+      .replace('{x}', x)
+      .replace('{y}', y);
+
+  const worker = async () => {
+    while (RUN && i < L.length) {
+      const j = i++;
+      const [z, x, y] = L[j].split('/');
+      const key = TKEY(t.st, z, x, y);
+      if (c) {
+        const hit = await c.match(key);
+        if (hit) {
+          bytes += +(hit.headers.get('x-size') || 0);
+          done++;
+          if (done % 25 === 0) updOff();
+          continue;
+        }
+      }
+      const t0 = Date.now();
+      try {
+        const r = await fetch(tileUrl(z, x, y, j), {
+          mode: 'cors',
+          cache: 'no-store',
+          credentials: 'omit'
+        });
+        if (r.ok) {
+          const b = await r.blob();
+          bytes += b.size;
+          if (c) {
+            await c.put(
+              key,
+              new Response(b, {
+                headers: { 'content-type': b.type || 'image/png', 'x-size': String(b.size) }
+              })
+            );
+          }
+        } else {
+          fail++;
+        }
+      } catch (e) {
+        fail++;
+        if (!navigator.onLine) RUN = false;
+      }
+      done++;
+      const elapsed = Date.now() - t0;
+      if (done % (native && elapsed < 25 ? 20 : 1) === 0 || done === L.length) updOff();
+      // Skip throttle sleep when native WebView served an already-cached tile instantly
+      if (!(native && elapsed < 25)) {
+        const w = 420 - elapsed;
+        if (w > 0) await new Promise(r => setTimeout(r, w));
+      }
+    }
+  };
+
+  await Promise.all([worker(), worker()]);
+  const full = done >= L.length;
+  RUN = false;
+  lsSet('eurotour_off_v3', JSON.stringify({ n: L.length, done, b: bytes, fail, full, t: Date.now() }));
+  updOff();
+  showToast(
+    full
+      ? `Карта сохранена: ${mb(bytes)}. Без сети откроется с экрана «Домой» или по ссылке`
+      : 'Сохранение приостановлено',
+    4000
+  );
+}
+
+export function initOffline() {
+  if (SWOK) {
+    const hadController = !!navigator.serviceWorker.controller;
+    let prompted = false;
+    const promptReload = () => {
+      if (prompted) return;
+      prompted = true;
+      showToast('Доступна новая версия · нажмите, чтобы обновить', 8000, () => location.reload());
+    };
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (hadController) promptReload();
+    });
+    navigator.serviceWorker
+      .register('./sw.js', { updateViaCache: 'none' })
+      .then(reg => {
+        reg.addEventListener('updatefound', () => {
+          const nw = reg.installing;
+          if (!nw) return;
+          nw.addEventListener('statechange', () => {
+            if (nw.state === 'activated' && hadController) promptReload();
+          });
+        });
+      })
+      .catch(() => {});
+  }
+
+  // Add-to-Home-Screen banner (with alps_a2hs fallback migration)
+  const std =
+    matchMedia('(display-mode: standalone)').matches ||
+    navigator.standalone ||
+    isNativeApp();
+  let bip = null;
+  const a = document.getElementById('a2hs');
+  const ab = document.getElementById('a2b');
+  const at = document.getElementById('a2t');
+  if (a && ab && at) {
+    const ios =
+      /iphone|ipad|ipod/i.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    if (ios) {
+      at.textContent =
+        'Добавьте на экран «Домой», чтобы карта работала без сети: «Поделиться» → «На экран „Домой“»';
+    }
+    addEventListener('beforeinstallprompt', e => {
+      e.preventDefault();
+      bip = e;
+      ab.textContent = 'Установить';
+    });
+    ab.onclick = async () => {
+      if (bip) {
+        bip.prompt();
+        try {
+          await bip.userChoice;
+        } catch (e) {}
+        bip = null;
+      }
+      a.classList.remove('on');
+      lsSet('eurotour_a2hs', '1');
+    };
+    if (
+      SWOK &&
+      !std &&
+      matchMedia('(pointer:coarse)').matches &&
+      !lsGet('eurotour_a2hs', 'alps_a2hs')
+    ) {
+      setTimeout(() => {
+        if (!document.querySelector('#sheet.on')) a.classList.add('on');
+      }, 2500);
+    }
+  }
+
+  updOff();
+}

@@ -1,0 +1,429 @@
+/* ═══ Eurotour Leaflet Map Overrides, Markers, Pills, Viewpoints & GPS ═══ */
+
+.leaflet-container {
+  font-family: var(--font-body);
+}
+.leaflet-tile-pane {
+  filter: none;
+}
+html[data-theme=dark].inv-tiles .leaflet-tile-pane {
+  filter: invert(1) hue-rotate(180deg) brightness(.92) contrast(.82) saturate(.35);
+}
+.leaflet-bottom {
+  bottom: var(--cardsH, 220px);
+}
+.leaflet-container .leaflet-control-attribution {
+  font-size: 8px;
+  padding: 0 3px;
+  background: transparent;
+  opacity: .55;
+  border-radius: 6px 0 0 6px;
+}
+.leaflet-container .leaflet-control-attribution a {
+  color: inherit;
+}
+html[data-theme=dark] .leaflet-container .leaflet-control-attribution {
+  background: rgba(20, 18, 16, .6);
+  color: #a8a09c;
+}
+html[data-theme=dark] .leaflet-container .leaflet-control-attribution a {
+  color: #d8d2ce;
+}
+
+/* Zero-flicker SVG route reveal during DRAW() */
+.drw-h {
+  opacity: 0 !important;
+}
+
+/* Base number pins (.bm) */
+.bm {
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  background: var(--cc, var(--route));
+  color: #fff;
+  border: 2px solid #fff;
+  font: 700 11px/1 var(--font-heading);
+  box-shadow: 0 3px 10px color-mix(in srgb, var(--cc, var(--route)) 40%, transparent);
+  cursor: pointer;
+}
+.bm.on {
+  background: color-mix(in srgb, var(--cc, var(--route)) 80%, #000);
+  font-size: 13px;
+}
+html[data-theme=dark] .bm {
+  border-color: #1c1917;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, .5);
+}
+html[data-theme=dark] .bm.on {
+  background: color-mix(in srgb, var(--cc, var(--route)) 85%, #fff);
+}
+
+/* Sight icon markers in base/leg view (.sm) */
+.sm {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--cc, var(--route)) 14%, #fff);
+  color: color-mix(in srgb, var(--cc, var(--route)) 72%, #000);
+  display: grid;
+  place-items: center;
+  box-shadow: inset 0 0 0 2px var(--cc, var(--route)), 0 2px 6px rgba(46, 32, 26, .2);
+  cursor: pointer;
+}
+.sm svg {
+  width: 15px;
+  height: 15px;
+}
+html[data-theme=dark] .sm {
+  background: color-mix(in srgb, var(--cc, var(--route)) 24%, #1c1917);
+  color: color-mix(in srgb, var(--cc, var(--route)) 80%, #fff);
+  box-shadow: inset 0 0 0 2px var(--cc, var(--route)), 0 2px 8px rgba(0, 0, 0, .5);
+}
+
+/* Day stop dots -> transparent outlined icons at zoom >= 12 (.dn, .zi .dn) */
+.dn {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  border: 4px solid var(--cc, var(--route));
+  box-shadow: 0 2px 6px color-mix(in srgb, #2d2b2b 28%, transparent);
+  cursor: pointer;
+}
+html[data-theme=dark] .dn {
+  background: #1c1917;
+}
+.dn svg {
+  display: none;
+}
+.zi .dn,
+.dn.sel,
+html[data-theme=dark] .zi .dn,
+html[data-theme=dark] .dn.sel {
+  position: relative;
+  left: -5px;
+  top: -5px;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.zi .dn svg,
+.dn.sel svg {
+  display: block;
+  position: absolute;
+  inset: 0;
+  width: 26px;
+  height: 26px;
+}
+.dn .dnh {
+  stroke: #fff;
+  stroke-width: 5.2;
+  opacity: .92;
+}
+html[data-theme=dark] .dn .dnh {
+  stroke: #141210;
+  opacity: .95;
+}
+.dn .dni {
+  stroke: var(--cc, var(--route));
+  stroke-width: 2;
+}
+.dn.sel .dni {
+  stroke: var(--cc, var(--route));
+  stroke-width: 2.4;
+}
+
+/* Parking markers (.pk, visible at zoom >= 12) */
+.pk {
+  display: none;
+  position: relative;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.zi .pk {
+  display: block;
+  left: -4px;
+  top: -4px;
+  width: 24px;
+  height: 24px;
+}
+.zi .pk svg {
+  position: absolute;
+  inset: 0;
+  width: 24px;
+  height: 24px;
+}
+.pk .dnh {
+  stroke: #fff;
+  stroke-width: 5.2;
+  opacity: .92;
+}
+html[data-theme=dark] .pk .dnh {
+  stroke: #141210;
+  opacity: .95;
+}
+.pk .dni {
+  stroke: var(--cc, var(--route));
+  stroke-width: 2.1;
+}
+
+/* Transfer hub rings (.xf) */
+.xf {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #fff;
+  border: 2.6px solid var(--cc, var(--route));
+  box-shadow: 0 0 0 2.5px rgba(255, 255, 255, .94), 0 1px 4px rgba(0, 0, 0, .22);
+  cursor: pointer;
+}
+html[data-theme=dark] .xf {
+  background: #141210;
+  box-shadow: 0 0 0 2.5px rgba(20, 18, 16, .95), 0 1px 5px rgba(0, 0, 0, .55);
+}
+.xf.sh {
+  display: none;
+}
+.zi .xf.sh {
+  display: block;
+}
+
+/* Viewpoints & photo-spot markers (v10-vp) */
+.vp {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  background: rgba(255, 255, 255, .94);
+  color: var(--cc, var(--route));
+  border: 2px solid var(--cc, var(--route));
+  box-shadow: 0 2px 7px rgba(30, 20, 15, .22);
+  transition: transform .14s cubic-bezier(.2, 0, 0, 1), background-color .15s, color .15s, box-shadow .18s;
+}
+.vp svg {
+  width: 13px;
+  height: 13px;
+  stroke-width: 2.2;
+}
+.vp.opt {
+  border-style: dashed;
+  border-width: 1.8px;
+  opacity: .86;
+}
+.vp:hover {
+  transform: scale(1.16);
+}
+.vp.sel {
+  background: var(--cc, var(--route));
+  color: #fff;
+  border-style: solid;
+  opacity: 1;
+  transform: scale(1.22);
+  box-shadow: 0 0 0 2.5px rgba(255, 255, 255, .95), 0 3px 10px rgba(30, 20, 15, .32);
+}
+html[data-theme=dark] .vp {
+  background: rgba(28, 25, 23, .94);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .55);
+}
+html[data-theme=dark] .vp.sel {
+  background: var(--cc, var(--route));
+  color: #141210;
+  box-shadow: 0 0 0 2.5px rgba(20, 18, 16, .95), 0 3px 12px rgba(0, 0, 0, .65);
+}
+
+.vp.mini {
+  width: 13px;
+  height: 13px;
+  border-width: 2px;
+  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, .92), 0 1px 4px rgba(30, 20, 15, .24);
+}
+.vp.mini.quick {
+  background: var(--cc, var(--route));
+  border-color: #fff;
+}
+.vp.mini.opt {
+  background: rgba(255, 255, 255, .94);
+  border-style: solid;
+  border-color: var(--cc, var(--route));
+}
+.vp.mini:hover {
+  transform: scale(1.35);
+}
+.vp.mini.sel {
+  transform: scale(1.45);
+  background: var(--cc, var(--route));
+  border-color: #fff;
+  box-shadow: 0 0 0 2.5px var(--cc, var(--route)), 0 2px 8px rgba(0, 0, 0, .35);
+}
+html[data-theme=dark] .vp.mini {
+  box-shadow: 0 0 0 1.5px rgba(20, 18, 16, .95), 0 1px 5px rgba(0, 0, 0, .55);
+}
+html[data-theme=dark] .vp.mini.quick {
+  border-color: #1c1917;
+}
+html[data-theme=dark] .vp.mini.opt {
+  background: #1c1917;
+}
+html[data-theme=dark] .vp.mini.sel {
+  background: var(--cc, var(--route));
+  border-color: #1c1917;
+}
+
+/* Map labels & transport/walk/lift pills */
+.leaflet-tooltip.lb {
+  background: none;
+  border: 0;
+  box-shadow: none;
+  padding: 0;
+  margin: 0;
+  font: 600 11px/1.1 var(--font-body);
+  color: var(--color-neutral-900);
+  text-shadow: 0 0 3px #fff, 0 0 3px #fff, 0 0 2px #fff, 0 0 1px #fff;
+  white-space: nowrap;
+}
+.leaflet-tooltip.lb::before {
+  display: none;
+}
+html[data-theme=dark] .leaflet-tooltip.lb {
+  color: #f1ece9;
+  text-shadow: 0 0 3px #141210, 0 0 3px #141210, 0 0 2px #141210, 0 0 1px #141210;
+}
+.leaflet-tooltip.lbase {
+  font-weight: 700;
+  font-size: 12px;
+}
+.leaflet-tooltip.lbase.on {
+  font-size: 14px;
+}
+.leaflet-tooltip.lb.sel {
+  background: rgba(255, 255, 255, .95);
+  padding: 4px 8px;
+  border-radius: 8px;
+  text-shadow: none;
+  font-weight: 700;
+  font-size: 12px;
+  box-shadow: 0 2px 10px rgba(46, 32, 26, .18);
+  z-index: 10;
+}
+html[data-theme=dark] .leaflet-tooltip.lb.sel {
+  background: rgba(40, 35, 33, .94);
+  text-shadow: none;
+}
+.zi .leaflet-tooltip-right.ls {
+  margin-left: 6px;
+}
+.zi .leaflet-tooltip-left.ls {
+  margin-left: -6px;
+}
+
+.leaflet-tooltip.lb.lleg,
+.leaflet-tooltip.lb.lwk,
+.leaflet-tooltip.lb.llift {
+  display: flex;
+  align-items: center;
+  padding: 0;
+  background: none;
+  border: 0;
+  box-shadow: none;
+  text-shadow: none;
+}
+.leaflet-tooltip.lb.lwk,
+.leaflet-tooltip.lb.lleg.sh,
+.leaflet-tooltip.lb.llift.sh {
+  display: none;
+}
+.zi .leaflet-tooltip.lb.lwk,
+.leaflet-tooltip.lb.lwk.always,
+.zi .leaflet-tooltip.lb.lleg.sh,
+.zi .leaflet-tooltip.lb.llift.sh {
+  display: flex;
+}
+
+.mpill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font: 700 11px/1.1 var(--font-body);
+  white-space: nowrap;
+  color: var(--cc);
+  background: rgba(255, 255, 255, .92);
+  border: 1px solid color-mix(in srgb, var(--cc) 32%, transparent);
+  border-radius: 999px;
+  padding: 3px 8px;
+  box-shadow: 0 2px 8px rgba(30, 20, 15, .14);
+}
+.mpill.wk {
+  font-weight: 600;
+  border-style: dashed;
+}
+.mpill.lf {
+  font-weight: 700;
+  border-width: 1.2px;
+}
+.mpill svg {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 12px;
+  stroke: var(--cc);
+  stroke-width: 2.3;
+}
+html[data-theme=dark] .mpill {
+  background: rgba(24, 21, 19, .90);
+  border-color: color-mix(in srgb, var(--cc) 45%, transparent);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, .48);
+}
+
+/* GPS live user location marker (.me) */
+.me {
+  position: relative;
+  width: 22px;
+  height: 22px;
+}
+.me i {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: #1f6feb;
+  border: 3px solid #fff;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, .35);
+}
+.me b {
+  position: absolute;
+  inset: -9px;
+  border-radius: 50%;
+  background: #1f6feb;
+  opacity: .25;
+  animation: mepulse 2s cubic-bezier(.2, 0, 0, 1) infinite;
+}
+.me s {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 0;
+  height: 0;
+  margin: -30px 0 0 -12px;
+  border-left: 12px solid transparent;
+  border-right: 12px solid transparent;
+  border-bottom: 26px solid rgba(31, 111, 235, .35);
+  transform-origin: 12px 30px;
+  display: none;
+}
+.me.hd s {
+  display: block;
+}
+@keyframes mepulse {
+  0% { transform: scale(.5); opacity: .35; }
+  100% { transform: scale(1.6); opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .me b { animation: none; }
+}

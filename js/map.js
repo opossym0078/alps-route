@@ -1,0 +1,1541 @@
+// Eurotour · Leaflet map, lazy offline basemap, route rendering, viewpoints & popovers
+
+import { S, $, DARK, CAS, CC, WIDE, RM, esc, escH, escAttr, lsSet, isPast } from './state.js';
+import { svgI } from './icons.js';
+import { hv, rtSegs, daySegs, dayPts, segCountrySlices, trimEnds, sliceTrim } from './geo.js';
+import {
+  D,
+  ensureBasemap,
+  ensurePlacesExtra,
+  ctB,
+  ctP,
+  ctOfPlace,
+  ccForCoord,
+  nm,
+  stopsOf,
+  ownB,
+  liftLabel,
+  gm,
+  siteHost,
+  gSearchU,
+  gDirU,
+  getParkData,
+  renderTicket,
+  renderTicketObj,
+  renderParkBox,
+  vpMapUrl,
+  vpParkUrl,
+  vpParkObj
+} from './data.js';
+import { schedDeclutter } from './declutter.js';
+
+const DIR_MAP = { l: 'left', r: 'right', t: 'top', b: 'bottom' };
+const ZI = 12;
+const PARK_DEDUP_KM = 0.12;
+
+let _drwId = 0;
+let _drwOff = null;
+let _popSeq = 0;
+let _popW = 0;
+let _popH = 0;
+let _mcRect = null;
+let _placePopRaf = 0;
+
+// Lazy offline vector basemap state
+let _baseGrp = null;
+let _baseLayers = null;
+let _baseLoading = false;
+let _baseWantVis = false;
+
+export function trimSegGroup(t) {
+  const map = S.map;
+  if (!map) return;
+  const raw = t.raw;
+  const tr = trimEnds(map, raw, map.getZoom(), t.ts || 0, t.te || 0);
+  const cp = sliceTrim(raw, 0, raw.length - 1, tr);
+  const u = cp.length >= 2 ? cp : raw;
+  if (t.cas) t.cas.setLatLngs(u);
+  if (t.subs) t.subs.forEach(s => s.pl.setLatLngs(sliceTrim(raw, s.a, s.b, tr)));
+  if (t.pls) t.pls.forEach(pl => pl.setLatLngs(u));
+}
+
+export function retrimRoutes() {
+  S.TRIMS.forEach(trimSegGroup);
+}
+
+export function DRAW(cs, fs, anim = true) {
+  const map = S.map;
+  if (!map) return;
+  if (_drwOff) {
+    _drwOff();
+    _drwOff = null;
+  }
+  if (typeof fs === 'boolean') {
+    anim = fs;
+    fs = null;
+  }
+  if (!fs && Array.isArray(cs) && cs.length > 1) {
+    fs = cs.slice(1);
+    cs = cs.slice(0, 1);
+  }
+  cs = (cs || []).filter(p => p && p._path);
+  fs = (fs || []).filter(p => p && p._path);
+  const all = [...cs, ...fs];
+  const id = ++_drwId;
+  if (!all.length) return;
+  if (!anim || !S.FLY_ANIM || RM()) {
+    retrimRoutes();
+    all.forEach(p => p._path.classList.remove('drw-h'));
+    return;
+  }
+  let done = 0;
+  let tm1 = null;
+  let tm2 = null;
+  const finTms = [];
+  const cleanup = () => {
+    clearTimeout(tm1);
+    clearTimeout(tm2);
+    finTms.forEach(clearTimeout);
+    map.off('moveend', onMove);
+    map.off('zoomstart', finishNow);
+  };
+  const finishNow = () => {
+    all.forEach(p => {
+      const e = p._path;
+      if (!e) return;
+      e.style.transition = '';
+      e.style.strokeDasharray = '';
+      e.style.strokeDashoffset = '';
+      e.classList.remove('drw-h');
+    });
+    cleanup();
+  };
+  const run = () => {
+    if (done || id !== _drwId) return;
+    done = 1;
+    clearTimeout(tm2);
+    map.off('moveend', onMove);
+    retrimRoutes();
+    requestAnimationFrame(() => {
+      if (id !== _drwId) return;
+      const Ec = cs.map(p => p._path).filter(e => e && e.isConnected);
+      const Ef = fs.map(p => p._path).filter(e => e && e.isConnected);
+      if (!Ec.length && !Ef.length) return;
+      const D_MS = 740;
+      const an = (e, n, del, dur, ease) => {
+        e.style.transition = 'none';
+        e.style.strokeDasharray = n + ' ' + n;
+        e.style.strokeDashoffset = n;
+        e.getBoundingClientRect();
+        e.classList.remove('drw-h');
+        requestAnimationFrame(() => {
+          if (id !== _drwId) return;
+          e.style.transition = `stroke-dashoffset ${dur}ms ${ease} ${del}ms`;
+          e.style.strokeDashoffset = '0';
+        });
+        finTms.push(
+          setTimeout(() => {
+            if (e.isConnected) {
+              e.style.transition = '';
+              e.style.strokeDasharray = '';
+              e.style.strokeDashoffset = '';
+            }
+          }, del + dur + 120)
+        );
+      };
+      const seq = E => {
+        if (!E.length) return;
+        const raw = E.map(e => e.getTotalLength());
+        const nz = E.filter((_, i) => raw[i] > 0.5);
+        E.forEach((e, i) => {
+          if (raw[i] <= 0.5) e.classList.remove('drw-h');
+        });
+        if (!nz.length) return;
+        if (nz.length === 1) {
+          an(nz[0], raw[E.indexOf(nz[0])] + 2, 0, D_MS, 'cubic-bezier(.25,.1,.25,1)');
+          return;
+        }
+        const Ls = nz.map(e => e.getTotalLength() + 2);
+        const T = Ls.reduce((a, v) => a + v, 0) || 1;
+        let c = 0;
+        nz.forEach((e, i) => {
+          const n = Ls[i];
+          an(e, n, Math.round((D_MS * c) / T), Math.max(1, Math.round((D_MS * n) / T)), 'linear');
+          c += n;
+        });
+      };
+      seq(Ec);
+      seq(Ef);
+      map.once('zoomstart', finishNow);
+    });
+  };
+  const onMove = () => run();
+  _drwOff = cleanup;
+  tm1 = setTimeout(() => {
+    if (id !== _drwId) return;
+    map.once('moveend', onMove);
+    tm2 = setTimeout(run, 1200);
+  }, 20);
+}
+
+function paintBaseLayers() {
+  const map = S.map;
+  if (!map) return;
+  const d = DARK();
+  map.getContainer().style.background = d ? '#1b2024' : '#dde2e5';
+  if (!_baseLayers) return;
+  _baseLayers.Ld.forEach(p =>
+    p.setStyle({ color: d ? '#3d3835' : '#c9c5c4', fillColor: d ? '#262220' : '#f3f2f2' })
+  );
+  _baseLayers.Lk.forEach(p => p.setStyle({ fillColor: d ? '#1b2024' : '#dde2e5' }));
+  _baseLayers.Rv.forEach(p => p.setStyle({ color: d ? '#2a3439' : '#c3ccd2' }));
+}
+
+async function ensureBasemapBuilt() {
+  if (_baseGrp || _baseLoading) return;
+  _baseLoading = true;
+  try {
+    const BM = await ensureBasemap();
+    const map = S.map;
+    if (!BM || !map) return;
+    if (!map.getPane('base')) {
+      map.createPane('base');
+      map.getPane('base').style.zIndex = 150;
+    }
+    const rd = L.canvas({ pane: 'base', padding: 0.1 });
+    const o = { pane: 'base', renderer: rd, interactive: false };
+    _baseGrp = L.layerGroup();
+    const Ld = (BM.land || []).map(p => L.polygon(p, { ...o, weight: 1, fillOpacity: 1 }).addTo(_baseGrp));
+    const Lk = (BM.lakes || []).map(p => L.polygon(p, { ...o, stroke: false, fillOpacity: 1 }).addTo(_baseGrp));
+    const Rv = (BM.rivers || []).map(([l, r]) =>
+      L.polyline(l, { ...o, weight: r <= 5 ? 2 : 1.3 }).addTo(_baseGrp)
+    );
+    _baseLayers = { Ld, Lk, Rv };
+    paintBaseLayers();
+    if (_baseWantVis && !map.hasLayer(_baseGrp)) _baseGrp.addTo(map);
+  } catch (e) {
+    // Offline basemap unavailable — silent fallback to container background
+  } finally {
+    _baseLoading = false;
+  }
+}
+
+function setBaseVis(on) {
+  _baseWantVis = !!on;
+  const map = S.map;
+  if (!map) return;
+  if (on) {
+    if (_baseGrp) {
+      if (!map.hasLayer(_baseGrp)) _baseGrp.addTo(map);
+    } else {
+      ensureBasemapBuilt();
+    }
+  } else if (_baseGrp && map.hasLayer(_baseGrp)) {
+    map.removeLayer(_baseGrp);
+  }
+}
+
+export function initMap() {
+  const map = L.map('map', {
+    zoomControl: false,
+    zoomSnap: 0.5,
+    zoomDelta: 0.5,
+    wheelPxPerZoomLevel: 100,
+    wheelDebounceTime: 60
+  }).setView([47.4, 11.2], 5.5);
+
+  S.map = map;
+  S.rdStatic = L.canvas({ padding: 0.25 });
+  S.paintBase = paintBaseLayers;
+  S.setBaseVis = setBaseVis;
+  paintBaseLayers();
+
+  try {
+    map.attributionControl && map.attributionControl.setPrefix(false);
+  } catch (e) {}
+
+  // Tile providers with automatic fallback & lazy offline vector basemap
+  const P = [
+    ['https://tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap', maxZoom: 19 }, 'osm'],
+    ['https://{s}.tile.openstreetmap.fr/osmfr/{z}/{x}/{y}.png', { subdomains: 'abc', attribution: '© OSM France', maxZoom: 19 }, 'osmfr'],
+    ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}', { attribution: '© Esri Topo', maxZoom: 18 }, 'etopo']
+  ];
+  let k = 0;
+  let tl = null;
+  let wd = null;
+
+  const use = i => {
+    clearTimeout(wd);
+    if (tl) map.removeLayer(tl);
+    k = i;
+    const q = P[i];
+    if (!q) return;
+    document.documentElement.classList.toggle('inv-tiles', DARK());
+    let err = 0;
+    let ok = 0;
+    const curTl = L.tileLayer(q[0], {
+      ...q[1],
+      crossOrigin: 'anonymous',
+      keepBuffer: 2,
+      updateWhenZooming: false,
+      errorTileUrl: 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=='
+    });
+    tl = curTl;
+    curTl
+      .on('tileload', e => {
+        if (tl !== curTl) return;
+        const src = e && e.tile && (e.tile.getAttribute('src') || e.tile.src || '');
+        if (/^data:/i.test(src)) return;
+        ok++;
+        clearTimeout(wd);
+        if (ok >= 4) setBaseVis(false);
+      })
+      .on('load', () => {
+        if (tl !== curTl) return;
+        if (ok > 0) {
+          setBaseVis(false);
+        } else if (err > 0) {
+          if (k < P.length - 1 && navigator.onLine) use(k + 1);
+          else setBaseVis(true);
+        }
+      })
+      .on('tileerror', () => {
+        if (tl !== curTl) return;
+        err++;
+        if (err >= 3 && err > ok * 2) {
+          if (k < P.length - 1) use(k + 1);
+          else if (ok === 0) setBaseVis(true);
+        }
+      });
+    curTl.addTo(map);
+    wd = setTimeout(() => {
+      if (tl !== curTl) return;
+      if (ok === 0) {
+        if (k < P.length - 1 && navigator.onLine) use(k + 1);
+        else setBaseVis(true);
+      }
+    }, 6500);
+  };
+
+  S.setTiles = () => {
+    document.documentElement.classList.toggle('inv-tiles', DARK());
+    if (!tl) use(0);
+  };
+  S.curTile = () => {
+    const q = P[k] || P[0];
+    return { url: q[0], st: q[2], sd: (q[1] && q[1].subdomains) || 'abc' };
+  };
+
+  if (navigator.onLine === false) setBaseVis(true);
+  S.setTiles();
+
+  S.lyrRoute = L.layerGroup().addTo(map);
+  S.lyrSights = L.layerGroup().addTo(map);
+  S.lyrBases = L.layerGroup().addTo(map);
+  S.lyrView = L.layerGroup();
+
+  const zIco = () => {
+    const c = map.getContainer();
+    const on = map.getZoom() >= ZI;
+    if (c.classList.contains('zi') !== on) {
+      c.classList.toggle('zi', on);
+      schedDeclutter(0);
+    }
+  };
+
+  map.on('zoomend', () => {
+    retrimRoutes();
+    zIco();
+    schedDeclutter(40);
+  });
+  map.on('moveend', () => schedDeclutter(40));
+  map.on('move zoom', schedPlacePop);
+  map.on('click', closePop);
+  zIco();
+  return map;
+}
+
+// Layout measurement helpers
+export function eqH() {
+  const c = $('#cards');
+  if (!c) return;
+  let off = true;
+  try {
+    off = WIDE() || !!S.DAY || !!S.LEGM;
+  } catch (e) {}
+  c.style.removeProperty('--eqH');
+  if (off) return;
+  const ks = [...c.children];
+  if (ks.length < 2) return;
+  c.style.setProperty('--eqH', Math.max(...ks.map(x => x.offsetHeight)) + 'px');
+}
+
+export function curCardH() {
+  const c = $('#cards');
+  if (!c) return 0;
+  try {
+    const el =
+      S.DAY || S.LEGM
+        ? c.firstElementChild
+        : c.querySelector('.card2.cur') || c.firstElementChild;
+    if (!el) return c.offsetHeight;
+    const cs = getComputedStyle(c);
+    return el.offsetHeight + parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
+  } catch (e) {
+    return c.offsetHeight;
+  }
+}
+
+export function layout() {
+  eqH();
+  const w = WIDE();
+  const topEl = $('#top');
+  const oh = topEl ? topEl.offsetHeight : 0;
+  S.SW = w ? (parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sw')) || 400) + 20 : 0;
+  if (!oh) return;
+  const th = oh + 10;
+  document.documentElement.style.setProperty('--topH', th + 'px');
+  S.topH = w ? 0 : th;
+  S.cardsH = w ? 0 : curCardH();
+  document.documentElement.style.setProperty('--cardsH', S.cardsH + 'px');
+}
+
+export function fly(bb, mz, anim) {
+  const map = S.map;
+  if (!map || !bb || !bb.isValid()) return;
+  layout();
+  const o = {
+    paddingTopLeft: [(S.SW ? 28 : 44) + S.SW, S.topH + 30],
+    paddingBottomRight: [28, S.cardsH + 20],
+    maxZoom: mz
+  };
+  map.stop();
+  if (!anim || RM()) return map.fitBounds(bb, { ...o, animate: false });
+  const c = map.getBounds();
+  const far = !c.pad(0.5).intersects(bb);
+  map.flyToBounds(bb, { ...o, duration: far ? 1.4 : 1, easeLinearity: 0.2 });
+}
+
+// Viewpoints layer
+export function vpItemsForView() {
+  const VP = D.VIEWPOINTS;
+  if (!VP) return [];
+  if (S.DAY) return (VP[S.DAY] || []).map(v => ({ v, d: S.DAY, ids: [v.id] }));
+  if (S.cur > 0 && S.LEG) {
+    const b = D.B[S.cur - 1];
+    const dk = b && b.days[0] && b.days[0].d;
+    return (VP[dk] || []).map(v => ({ v, d: dk, ids: [v.id] }));
+  }
+  const raw = [];
+  if (S.cur > 0) {
+    const b = D.B[S.cur - 1];
+    if (b) b.days.forEach(dy => (VP[dy.d] || []).forEach(v => raw.push({ v, d: dy.d })));
+  } else {
+    Object.entries(VP).forEach(([d, a]) => (a || []).forEach(v => raw.push({ v, d })));
+  }
+  const out = [];
+  raw.forEach(x => {
+    const dup = out.find(o => hv(o.v.ll, x.v.ll) < 0.15);
+    if (dup) {
+      dup.ids.push(x.v.id);
+      if (x.v.t === 'quick' && dup.v.t !== 'quick') dup.v = x.v;
+    } else {
+      out.push({ v: x.v, d: x.d, ids: [x.v.id] });
+    }
+  });
+  return out;
+}
+
+export function renderViewpoints() {
+  if (!S.lyrView || !S.map) return;
+  S.lyrView.clearLayers();
+  if (!S.VP_ON) return;
+  if (!S.map.hasLayer(S.lyrView)) S.lyrView.addTo(S.map);
+  const isMini = !S.DAY && S.cur === 0;
+  vpItemsForView().forEach(({ v, d, ids }) => {
+    const cc =
+      v.cc ||
+      (S.DAY ? ctB(D.DAYPLAN[S.DAY].b) : S.cur > 0 ? ctB(S.cur - 1) : 'it');
+    const cls = 'vp ' + (v.t === 'quick' ? 'quick' : 'opt') + (isMini ? ' mini' : '');
+    const sz = isMini ? 13 : 24;
+    const html = isMini
+      ? `<div class="${cls}" data-vp="${ids.join(',')}" style="--cc:var(--c-${cc})" title="${esc(v.n)}"></div>`
+      : `<div class="${cls}" data-vp="${ids.join(',')}" style="--cc:var(--c-${cc})" title="${esc(v.n)}">${svgI('cam', '')}</div>`;
+    const m = L.marker(v.ll, {
+      icon: L.divIcon({ className: '', html, iconSize: [sz, sz], iconAnchor: [sz / 2, sz / 2] }),
+      zIndexOffset: isMini ? 350 : v.t === 'quick' ? 480 : 440
+    }).addTo(S.lyrView);
+    m.on('click', e => {
+      L.DomEvent.stop(e);
+      showPop({ vp: 1, v, d, ll: v.ll, n: v.n });
+    });
+  });
+}
+
+export function syncVpBtn() {
+  const b = $('#vpBtn');
+  if (b) {
+    b.classList.toggle('on', S.VP_ON);
+    b.setAttribute('aria-pressed', String(S.VP_ON));
+    b.title = S.VP_ON ? 'Скрыть фототочки на карте' : 'Показать фототочки на карте';
+  }
+  if (S.VP_ON) {
+    if (S.map && S.lyrView && !S.map.hasLayer(S.lyrView)) S.lyrView.addTo(S.map);
+  } else {
+    if (S.map && S.lyrView && S.map.hasLayer(S.lyrView)) S.map.removeLayer(S.lyrView);
+    const p = $('#pop');
+    if (p && p.dataset.vp === '1') hidePop();
+  }
+  renderViewpoints();
+}
+
+export function toggleViewpoints() {
+  S.VP_ON = !S.VP_ON;
+  lsSet('eurotour_vp', S.VP_ON ? '1' : '0');
+  syncVpBtn();
+}
+
+export function selVp(id) {
+  document.querySelectorAll('.vp.sel').forEach(e => e.classList.remove('sel'));
+  if (id) {
+    document.querySelectorAll('.vp[data-vp]').forEach(e => {
+      if ((e.dataset.vp || '').split(',').includes(id)) e.classList.add('sel');
+    });
+  }
+}
+
+export function selDn(k) {
+  document.querySelectorAll('.dn.sel').forEach(e => e.classList.remove('sel'));
+  selVp(null);
+  if (k != null) {
+    const e = document.querySelector(`.dn[data-i="${k}"]`);
+    if (e) e.classList.add('sel');
+  }
+}
+
+// Overview / Base / Leg map renderer
+export function render(anim = true) {
+  if (S.DAY) return renderDay(anim);
+  const { lyrRoute, lyrSights, lyrBases, rdStatic } = S;
+  lyrRoute.clearLayers();
+  lyrSights.clearLayers();
+  lyrBases.clearLayers();
+  S.BT = [];
+  S.TRIMS = [];
+
+  const act = S.cur > 0 ? D.B[S.cur - 1] : null;
+
+  [...D.B]
+    .sort((a, b) => (a === act) - (b === act))
+    .forEach(b => {
+      const li = D.B.indexOf(b);
+      const segs = rtSegs(b.route);
+      if (!segs.length) return;
+      const on = act === b && S.LEG;
+      const hi = on || !act;
+      const past = isPast(b.days[0].d);
+      const cls = on ? 'drw-h' : '';
+      const casL = [];
+      const fgL = [];
+      const rOpt = on ? {} : { renderer: rdStatic };
+
+      segs.forEach(sg => {
+        const pw = hi
+          ? L.polyline(sg.p, {
+              ...rOpt,
+              color: CAS(),
+              weight: on ? 10 : 7,
+              interactive: false,
+              lineJoin: 'round',
+              className: cls
+            }).addTo(lyrRoute)
+          : null;
+        let subs;
+        let prs;
+        if (hi && !past) {
+          subs = segCountrySlices(sg, ctB(li)).map(s => ({
+            a: s.a,
+            b: s.b,
+            pl: L.polyline(s.p, {
+              ...rOpt,
+              color: CC(s.c),
+              weight: on ? 5.5 : 3.5,
+              interactive: false,
+              lineJoin: 'round',
+              className: cls
+            }).addTo(lyrRoute)
+          }));
+          prs = subs.map(s => s.pl);
+        } else {
+          prs = [
+            L.polyline(sg.p, {
+              ...rOpt,
+              color: S.GREY,
+              weight: on ? 5.5 : hi ? 3.5 : 3,
+              opacity: hi ? 0.6 : 0.75,
+              interactive: false,
+              lineJoin: 'round',
+              className: cls
+            }).addTo(lyrRoute)
+          ];
+          subs = prs.map(pl => ({ a: 0, b: sg.p.length - 1, pl }));
+        }
+        if (pw) casL.push(pw);
+        fgL.push(...prs);
+        if (on && (sg.ts || sg.te)) {
+          S.TRIMS.push({ raw: sg.p, cas: pw, subs, ts: sg.ts ? 10 : 0, te: sg.te ? 10 : 0 });
+        }
+      });
+
+      if (on) {
+        DRAW(casL, fgL, anim);
+        const xfs = (!Array.isArray(b.route) && b.route.xf) || [];
+        const d0 = b.days[0] && b.days[0].d;
+        const dayXfers = (d0 && D.XFER[d0]) || [];
+        // Render ALL Leg View transfer rings visibly (do NOT suppress near b.en hubs!)
+        xfs.forEach(item => {
+          const ll = Array.isArray(item) ? [item[0], item[1]] : item.ll;
+          if (!ll) return;
+          const matchXf = dayXfers.find(x => x.ll && hv(ll, x.ll) < 0.35);
+          const cc =
+            (!Array.isArray(item) && item.cc) ||
+            (matchXf && matchXf.cc) ||
+            ccForCoord(ll, segs, dayXfers, ctB(li));
+          const hasEnStop = b.en.some(s => hv(ll, [s[1], s[2]]) < 0.12);
+          const m = L.marker(ll, {
+            icon: L.divIcon({
+              className: '',
+              html: `<div class="xf" style="--cc:var(--c-${cc})"></div>`,
+              iconSize: [12, 12],
+              iconAnchor: [6, 6]
+            }),
+            zIndexOffset: 1200,
+            interactive: !!matchXf && !hasEnStop
+          }).addTo(lyrSights);
+          if (matchXf && !hasEnStop) {
+            m.on('click', e => {
+              L.DomEvent.stop(e);
+              showPop({
+                xf: 1,
+                n: 'Пересадка · ' + matchXf.n,
+                ll: matchXf.ll,
+                d: d0,
+                dr: matchXf.d,
+                ds: matchXf.ds,
+                u: matchXf.u,
+                cc
+              });
+            });
+          }
+        });
+      }
+
+      if (li > 0) {
+        segs.forEach(sg =>
+          L.polyline(sg.p, {
+            renderer: rdStatic,
+            color: '#000',
+            opacity: 0,
+            weight: 22,
+            lineJoin: 'round'
+          })
+            .on('click', e => {
+              L.DomEvent.stop(e);
+              S.actions.openLeg && S.actions.openLeg(li);
+            })
+            .addTo(lyrRoute)
+        );
+      }
+    });
+
+  D.B.forEach((b, i) => {
+    const on = act === b;
+    b.all.forEach((s, j) => {
+      const ll = [s[1], s[2]];
+      if (on && (i === 0 || (S.LEG ? j < b.en.length : j >= b.en.length || ownB(s, i)))) {
+        if ((j >= b.en.length || i === 0) && !S.LEG) {
+          L.polyline([b.ll, ll], {
+            color: CC(ctP(s, i)),
+            opacity: 0.5,
+            weight: 2,
+            dashArray: '2 6',
+            lineCap: 'round',
+            interactive: false
+          }).addTo(lyrSights);
+        }
+        const m = L.marker(ll, {
+          icon: L.divIcon({
+            className: '',
+            html: `<div class="sm" style="--cc:var(--c-${ctP(s, i)})">${svgI(s[3], '')}</div>`,
+            iconSize: [28, 28],
+            iconAnchor: [14, 14]
+          }),
+          zIndexOffset: 500
+        }).addTo(lyrSights);
+        m.bindTooltip(nm(s[0]), { permanent: true, direction: 'right', offset: [12, 0], className: 'lb ls' });
+        m.on('click', e => {
+          L.DomEvent.stop(e);
+          showPop(i, j);
+        });
+      } else {
+        const m = L.circleMarker(ll, {
+          renderer: rdStatic,
+          radius: 4.5,
+          color: CAS(),
+          weight: 1.5,
+          fillColor: S.GREY,
+          fillOpacity: 1
+        }).addTo(lyrSights);
+        m.on('click', e => {
+          L.DomEvent.stop(e);
+          S.actions.goCard && S.actions.goCard(i + 1, i > 0 && j < b.en.length);
+          setTimeout(() => showPop(i, j), 700);
+        });
+      }
+    });
+  });
+
+  D.B.forEach((b, i) => {
+    const on = act === b;
+    const lab = String(i + 1);
+    const hh = on ? 32 : 26;
+    const w = hh;
+    const m = L.marker(b.ll, {
+      icon: L.divIcon({
+        className: '',
+        html: `<div class="bm${on ? ' on' : ''}" style="width:${w}px;height:${hh}px;--cc:var(--c-${ctB(i)})">${lab}</div>`,
+        iconSize: [w, hh],
+        iconAnchor: [w / 2, hh / 2]
+      }),
+      zIndexOffset: on ? 2000 : 1000
+    }).addTo(lyrBases);
+    const d = DIR_MAP[b.lab] || 'right';
+    const o = d === 'left' ? [-w / 2 - 2, 0] : d === 'right' ? [w / 2 + 2, 0] : d === 'top' ? [0, -hh / 2] : [0, hh / 2];
+    m.bindTooltip(String(b.n).split(' · ')[0], {
+      permanent: true,
+      direction: d,
+      offset: o,
+      className: 'lb lbase' + (on ? ' on' : '')
+    });
+    S.BT.push({ m, d, w, hh });
+    m.on('click', e => {
+      L.DomEvent.stop(e);
+      S.actions.goCard && S.actions.goCard(i + 1);
+    });
+  });
+
+  renderViewpoints();
+  schedDeclutter();
+}
+
+// End-leg (8.02 Budapest -> BUD) dedicated map renderer with full DRAW(), segCountrySlices() & LEGL['8.02']
+export function renderEndLeg(anim = true) {
+  const { lyrRoute, lyrSights, lyrBases, rdStatic } = S;
+  const lastBi = D.B.length - 1;
+  const lastBase = D.B[lastBi];
+  const cc = ctB(lastBi);
+  const dk = '8.02';
+
+  lyrRoute.clearLayers();
+  lyrSights.clearLayers();
+  lyrBases.clearLayers();
+  S.BT = [];
+  S.TRIMS = [];
+
+  D.B.forEach(b =>
+    rtSegs(b.route).forEach(sg =>
+      L.polyline(sg.p, {
+        renderer: rdStatic,
+        color: S.GREY4,
+        weight: 2.5,
+        opacity: 0.7,
+        interactive: false
+      }).addTo(lyrRoute)
+    )
+  );
+
+  const sg8 = daySegs(D.DAYR[dk]);
+  const segs = sg8.length ? sg8 : [{ p: [lastBase.ll, D.AIR_OUT], cs: [[cc, 0, 1]] }];
+  const casL = [];
+  const fgL = [];
+  segs.forEach(sg => {
+    const pw = L.polyline(sg.p, {
+      color: CAS(),
+      weight: 10,
+      interactive: false,
+      lineJoin: 'round',
+      className: 'drw-h'
+    }).addTo(lyrRoute);
+    const subs = segCountrySlices(sg, cc).map(s => ({
+      a: s.a,
+      b: s.b,
+      pl: L.polyline(s.p, {
+        color: CC(s.c),
+        weight: 5.5,
+        interactive: false,
+        lineJoin: 'round',
+        className: 'drw-h'
+      }).addTo(lyrRoute)
+    }));
+    casL.push(pw);
+    fgL.push(...subs.map(s => s.pl));
+    if (sg.ts || sg.te) {
+      S.TRIMS.push({ raw: sg.p, cas: pw, subs, ts: sg.ts ? 10 : 0, te: sg.te ? 10 : 0 });
+    }
+  });
+  DRAW(casL, fgL, anim);
+
+  // Budapest base marker
+  const hh = 32;
+  const mBase = L.marker(lastBase.ll, {
+    icon: L.divIcon({
+      className: '',
+      html: `<div class="bm on" style="width:${hh}px;height:${hh}px;--cc:var(--c-${cc})">${D.B.length}</div>`,
+      iconSize: [hh, hh],
+      iconAnchor: [hh / 2, hh / 2]
+    }),
+    zIndexOffset: 2000
+  }).addTo(lyrBases);
+  mBase.bindTooltip(String(lastBase.n).split(' · ')[0], {
+    permanent: true,
+    direction: 'left',
+    offset: [-hh / 2 - 2, 0],
+    className: 'lb lbase on'
+  });
+  S.BT.push({ m: mBase, d: 'left', w: hh, hh });
+
+  // Airport BUD destination marker
+  const budIdx = D.IDX['Аэропорт Будапешт (BUD)'];
+  const budLl = budIdx ? [budIdx.s[1], budIdx.s[2]] : D.AIR_OUT;
+  const mAir = L.marker(budLl, {
+    icon: L.divIcon({
+      className: '',
+      html: `<div class="sm" style="--cc:var(--c-${cc})">${svgI('pln', '')}</div>`,
+      iconSize: [28, 28],
+      iconAnchor: [14, 14]
+    }),
+    zIndexOffset: 600
+  }).addTo(lyrSights);
+  mAir.bindTooltip('Аэропорт BUD', {
+    permanent: true,
+    direction: 'right',
+    offset: [12, 0],
+    className: 'lb ls'
+  });
+  if (budIdx) {
+    mAir.on('click', e => {
+      L.DomEvent.stop(e);
+      showPop(budIdx.bi, budIdx.si);
+    });
+  }
+
+  (D.XFER[dk] || []).forEach(x => {
+    const xcc = x.cc || cc;
+    const m = L.marker(x.ll, {
+      icon: L.divIcon({
+        className: '',
+        html: `<div class="xf${x.sh ? ' sh' : ''}" style="--cc:var(--c-${xcc})"></div>`,
+        iconSize: [12, 12],
+        iconAnchor: [6, 6]
+      }),
+      zIndexOffset: 1200
+    }).addTo(lyrSights);
+    m.on('click', e => {
+      L.DomEvent.stop(e);
+      showPop({ xf: 1, n: 'Пересадка · ' + x.n, ll: x.ll, d: dk, dr: x.d, ds: x.ds, u: x.u, cc: xcc });
+    });
+  });
+
+  (D.LEGL[dk] || []).forEach(l => {
+    const lcc = l.cc || cc;
+    L.tooltip({
+      permanent: true,
+      direction: 'center',
+      className: 'lb lleg' + (l.sh ? ' sh' : ''),
+      interactive: false
+    })
+      .setLatLng(l.ll)
+      .setContent(`<span class="mpill" style="--cc:var(--c-${lcc})">${svgI(l.ico || (l.trn ? 'trn' : 'car'), '')}${l.t}</span>`)
+      .addTo(lyrSights);
+  });
+
+  renderViewpoints();
+  retrimRoutes();
+  schedDeclutter();
+  const lls = [...segs.flatMap(sg => sg.p || []), lastBase.ll, budLl];
+  fly(L.latLngBounds(lls), 13, anim);
+}
+
+// Single-day map renderer
+export function renderDay(anim = true) {
+  const { lyrRoute, lyrSights, lyrBases, rdStatic } = S;
+  const dayKey = S.DAY;
+  const dp = D.DAYPLAN[dayKey];
+  if (!dp) return;
+  const baseCc = ctB(dp.b);
+
+  lyrRoute.clearLayers();
+  lyrSights.clearLayers();
+  lyrBases.clearLayers();
+  S.BT = [];
+  S.TRIMS = [];
+
+  D.B.forEach(b =>
+    rtSegs(b.route).forEach(sg =>
+      L.polyline(sg.p, {
+        renderer: rdStatic,
+        color: S.GREY4,
+        weight: 2.5,
+        opacity: 0.7,
+        interactive: false
+      }).addTo(lyrRoute)
+    )
+  );
+
+  const st = stopsOf(dayKey);
+  const r = D.DAYR[dayKey];
+  const segs = daySegs(r);
+  const pts = dayPts(r);
+  const dayWalks = D.WALK.filter(w => w.d === dayKey);
+  const dayLifts = D.LIFT.filter(l => l.d === dayKey);
+  const liftStops = new Set(dayLifts.map(l => l.s));
+  const pureWalk = dp.walk === 1;
+
+  if (pureWalk && !dayWalks.length) {
+    L.polyline(
+      st.map(s => s.ll),
+      {
+        color: CC(baseCc),
+        opacity: 0.5,
+        weight: 2,
+        dashArray: '2 6',
+        lineCap: 'round',
+        interactive: false
+      }
+    ).addTo(lyrRoute);
+  }
+
+  if (segs.length) {
+    const casL = [];
+    const fgL = [];
+    segs.forEach(sg => {
+      const pw = L.polyline(sg.p, {
+        color: CAS(),
+        weight: 10,
+        interactive: false,
+        lineJoin: 'round',
+        className: 'drw-h'
+      }).addTo(lyrRoute);
+      const subs = segCountrySlices(sg, baseCc).map(s => ({
+        a: s.a,
+        b: s.b,
+        pl: L.polyline(s.p, {
+          color: CC(s.c),
+          weight: 5.5,
+          interactive: false,
+          lineJoin: 'round',
+          className: 'drw-h'
+        }).addTo(lyrRoute)
+      }));
+      casL.push(pw);
+      fgL.push(...subs.map(s => s.pl));
+      if (sg.ts || sg.te) {
+        S.TRIMS.push({ raw: sg.p, cas: pw, subs, ts: sg.ts ? 10 : 0, te: sg.te ? 10 : 0 });
+      }
+    });
+    DRAW(casL, fgL, anim);
+  }
+
+  if (pts.length) {
+    st.forEach(s => {
+      if (s.base != null || s.walk || D.PARK[s.n] || liftStops.has(s.n)) return;
+      let bd = 1e9;
+      let bp = null;
+      for (const p of pts) {
+        const d = hv(p, s.ll);
+        if (d < bd) {
+          bd = d;
+          bp = p;
+        }
+      }
+      if (bd > 0.25 && bp) {
+        L.polyline([bp, s.ll], {
+          color: CC(ctOfPlace(s.n, baseCc)),
+          opacity: 0.5,
+          weight: 3,
+          dashArray: '2 7',
+          lineCap: 'round',
+          interactive: false
+        }).addTo(lyrRoute);
+      }
+    });
+  }
+
+  let n = 0;
+  const seen = new Set();
+  st.forEach(s => {
+    if (s.base != null) {
+      if (seen.has(s.base)) return;
+      seen.add(s.base);
+      const lab = String(s.base + 1);
+      const hh = 28;
+      const w = hh;
+      const m = L.marker(s.ll, {
+        icon: L.divIcon({
+          className: '',
+          html: `<div class="bm on" style="width:${w}px;height:${hh}px;--cc:var(--c-${ctB(s.base)})">${lab}</div>`,
+          iconSize: [w, hh],
+          iconAnchor: [w / 2, hh / 2]
+        }),
+        zIndexOffset: 2000
+      }).addTo(lyrBases);
+      m.bindTooltip(s.n, {
+        permanent: true,
+        direction: 'right',
+        offset: [w / 2 + 2, 0],
+        className: 'lb lbase on'
+      });
+      S.BT.push({ m, d: 'right', w, hh });
+      return;
+    }
+    n++;
+    const cc = ctOfPlace(s.n, baseCc);
+    const ic = s.s[3] || 'pin';
+    const m = L.marker(s.ll, {
+      icon: L.divIcon({
+        className: '',
+        html: `<div class="dn" data-i="${s.bi}_${s.si}" style="--cc:var(--c-${cc})">${svgI(ic, 'dnh')}${svgI(ic, 'dni')}</div>`,
+        iconSize: [16, 16],
+        iconAnchor: [8, 8]
+      }),
+      zIndexOffset: 1000 - n
+    }).addTo(lyrSights);
+    m.bindTooltip(nm(s.n), { permanent: true, direction: 'right', offset: [10, 0], className: 'lb ls' });
+    m.on('click', e => {
+      L.DomEvent.stop(e);
+      showPop(s.bi, s.si);
+    });
+  });
+
+  const pkPts = [];
+  dayWalks.forEach(w => {
+    const cc = w.cc || baseCc;
+    const col = CC(cc);
+    L.polyline(w.c, {
+      color: CAS(),
+      weight: 6,
+      opacity: 0.72,
+      interactive: false,
+      lineJoin: 'round',
+      lineCap: 'round'
+    }).addTo(lyrRoute);
+    L.polyline(w.c, {
+      color: col,
+      weight: 3.2,
+      dashArray: '0.5 7',
+      lineCap: 'round',
+      lineJoin: 'round',
+      interactive: false
+    }).addTo(lyrRoute);
+    if (w.p && !pkPts.some(p => hv(p, w.p) < PARK_DEDUP_KM)) {
+      pkPts.push(w.p);
+      const m = L.marker(w.p, {
+        icon: L.divIcon({
+          className: '',
+          html: `<div class="pk" style="--cc:var(--c-${cc})">${svgI('pkg', 'dnh')}${svgI('pkg', 'dni')}</div>`,
+          iconSize: [16, 16],
+          iconAnchor: [8, 8]
+        }),
+        zIndexOffset: 900
+      }).addTo(lyrSights);
+      m.on('click', e => {
+        L.DomEvent.stop(e);
+        showPop({
+          pk: 1,
+          n: w.pn ? w.pn.split(' · ')[0] : 'Парковка',
+          ll: w.p,
+          d: w.d,
+          dr: w.pn,
+          ic: 'pkg',
+          s: w.a,
+          u: w.pu,
+          q: w.pq,
+          p: w.pp,
+          paid: w.paid,
+          note: w.pnote,
+          cc,
+          ds: `Оставляем машину здесь. Дальше пешком по пунктиру: ${w.t} с возвратом к машине.`
+        });
+      });
+    }
+    L.tooltip({
+      permanent: true,
+      direction: 'center',
+      className: 'lb lwk' + (pureWalk ? ' always' : ''),
+      interactive: false
+    })
+      .setLatLng(w.m)
+      .setContent(`<span class="mpill wk" style="--cc:var(--c-${cc})">${svgI('wlk', '')}${w.t}</span>`)
+      .addTo(lyrSights);
+  });
+
+  dayLifts.forEach(lf => {
+    const cc = lf.cc || baseCc;
+    const col = CC(cc);
+    const lt = liftLabel(lf);
+    const pCas = L.polyline(lf.c, {
+      color: CAS(),
+      weight: 6.5,
+      opacity: 0.84,
+      interactive: false,
+      lineCap: 'round',
+      lineJoin: 'round'
+    }).addTo(lyrRoute);
+    const pCab = L.polyline(lf.c, {
+      color: col,
+      weight: 2.2,
+      opacity: 0.95,
+      interactive: false,
+      lineCap: 'round',
+      lineJoin: 'round'
+    }).addTo(lyrRoute);
+    const pDot = L.polyline(lf.c, {
+      color: col,
+      weight: 5.4,
+      opacity: 0.95,
+      dashArray: '0.1 14',
+      lineCap: 'round',
+      interactive: false
+    }).addTo(lyrRoute);
+    if (lf.ts || lf.te) {
+      S.TRIMS.push({ raw: lf.c, pls: [pCas, pCab, pDot], ts: lf.ts ? 8 : 0, te: lf.te ? 8 : 0 });
+    }
+    if (!lf.ts) {
+      L.circleMarker(lf.c[0], {
+        radius: 3.5,
+        color: CAS(),
+        weight: 1.8,
+        fillColor: col,
+        fillOpacity: 1,
+        interactive: false
+      }).addTo(lyrRoute);
+    }
+    if (lf.p && !pkPts.some(p => hv(p, lf.p) < PARK_DEDUP_KM)) {
+      pkPts.push(lf.p);
+      const m = L.marker(lf.p, {
+        icon: L.divIcon({
+          className: '',
+          html: `<div class="pk" style="--cc:var(--c-${cc})">${svgI('pkg', 'dnh')}${svgI('pkg', 'dni')}</div>`,
+          iconSize: [16, 16],
+          iconAnchor: [8, 8]
+        }),
+        zIndexOffset: 900
+      }).addTo(lyrSights);
+      m.on('click', e => {
+        L.DomEvent.stop(e);
+        showPop({
+          pk: 1,
+          n: lf.pn || 'Парковка у канатки',
+          ll: lf.p,
+          d: lf.d,
+          dr: lf.pn,
+          ic: 'pkg',
+          s: lf.s,
+          u: lf.pu,
+          q: lf.pq,
+          p: lf.pp,
+          paid: lf.paid,
+          note: lf.pnote,
+          cc,
+          ds: lf.pds || `Оставляем машину у нижней станции. Дальше на канатке ${lf.n} (${lt} в одну сторону).`
+        });
+      });
+    }
+    L.tooltip({
+      permanent: true,
+      direction: 'center',
+      className: 'lb llift' + (lf.sh ? ' sh' : ''),
+      interactive: false
+    })
+      .setLatLng(lf.m)
+      .setContent(`<span class="mpill lf" style="--cc:var(--c-${cc})">${svgI(lf.ico || 'cbl', '')}${lt}</span>`)
+      .addTo(lyrSights);
+  });
+
+  st.forEach(s => {
+    if (s.base != null) return;
+    const pk = D.PARK[s.n];
+    if (!pk || pkPts.some(p => hv(p, pk) < PARK_DEDUP_KM)) return;
+    pkPts.push(pk);
+    const cc = ctOfPlace(s.n, baseCc);
+    const nearNames = [
+      ...new Set(
+        st
+          .filter(x => x.base == null && D.PARK[x.n] && hv(D.PARK[x.n], pk) < PARK_DEDUP_KM)
+          .map(x => nm(x.n))
+      )
+    ];
+    const info = D.PARK_INFO[s.n] || '';
+    const parts = info.split(' · ');
+    const title = parts[0] || 'Парковка · ' + nm(s.n);
+    const sub = parts.slice(1).join(' · ') || nearNames.join(', ');
+    const ds = info ? `${info}. Для: ${nearNames.join(', ')}.` : `Парковка для: ${nearNames.join(', ')}.`;
+    const m = L.marker(pk, {
+      icon: L.divIcon({
+        className: '',
+        html: `<div class="pk" style="--cc:var(--c-${cc})">${svgI('pkg', 'dnh')}${svgI('pkg', 'dni')}</div>`,
+        iconSize: [16, 16],
+        iconAnchor: [8, 8]
+      }),
+      zIndexOffset: 900
+    }).addTo(lyrSights);
+    m.on('click', e => {
+      L.DomEvent.stop(e);
+      showPop({
+        pk: 1,
+        n: title,
+        ll: pk,
+        d: dayKey,
+        dr: sub,
+        ic: 'pkg',
+        s: s.n,
+        near: nearNames.join(', '),
+        cc,
+        ds
+      });
+    });
+  });
+
+  // Transfer rings with zIndexOffset 1200 so they always appear visibly above .dn stop dots
+  (D.XFER[dayKey] || []).forEach(x => {
+    const cc = x.cc || baseCc;
+    const m = L.marker(x.ll, {
+      icon: L.divIcon({
+        className: '',
+        html: `<div class="xf${x.sh ? ' sh' : ''}" style="--cc:var(--c-${cc})"></div>`,
+        iconSize: [12, 12],
+        iconAnchor: [6, 6]
+      }),
+      zIndexOffset: 1200
+    }).addTo(lyrSights);
+    m.on('click', e => {
+      L.DomEvent.stop(e);
+      showPop({
+        xf: 1,
+        n: 'Пересадка · ' + x.n,
+        ll: x.ll,
+        d: dayKey,
+        dr: x.d,
+        ds: x.ds,
+        u: x.u,
+        cc
+      });
+    });
+  });
+
+  (D.LEGL[dayKey] || []).forEach(l => {
+    const cc = l.cc || baseCc;
+    L.tooltip({
+      permanent: true,
+      direction: 'center',
+      className: 'lb lleg' + (l.sh ? ' sh' : ''),
+      interactive: false
+    })
+      .setLatLng(l.ll)
+      .setContent(
+        `<span class="mpill" style="--cc:var(--c-${cc})">${svgI(l.ico || (l.trn ? 'trn' : 'car'), '')}${l.t}</span>`
+      )
+      .addTo(lyrSights);
+  });
+
+  renderViewpoints();
+  retrimRoutes();
+  schedDeclutter();
+}
+
+// Popover rendering & rAF-throttled positioning (fixes legacy PREV corruption & layout thrash)
+function applyMobilePopPosition(pop) {
+  const cards = $('#cards');
+  const W = innerWidth;
+  const H = innerHeight;
+  const c = (cards && (cards.querySelector('.card2.cur') || cards.children[0])) || null;
+  const r = c && c.getBoundingClientRect();
+  const cw = r ? r.width : W - 40;
+  const gap = r ? Math.max(8, H - r.bottom) : 12;
+  pop.style.left = pop.style.right = (W - cw) / 2 + 'px';
+  pop.style.top = 'auto';
+  pop.style.width = 'auto';
+  pop.style.bottom = (r ? H - r.top + gap : S.cardsH + 8) + 'px';
+  const pr = pop.getBoundingClientRect();
+  _popW = pr.width;
+  _popH = pr.height;
+  return pr;
+}
+
+export function refreshPopMetrics() {
+  const pop = $('#pop');
+  if (!pop || !S.map) return;
+  _mcRect = S.map.getContainer().getBoundingClientRect();
+  if (!pop.classList.contains('on')) return;
+  if (WIDE()) {
+    pop.style.bottom = 'auto';
+    pop.style.right = 'auto';
+    pop.style.width = '';
+    _popW = pop.offsetWidth;
+    _popH = pop.offsetHeight;
+  } else {
+    applyMobilePopPosition(pop);
+  }
+}
+
+export function placePop() {
+  const pop = $('#pop');
+  if (!S.POPLL || !pop || !pop.classList.contains('on') || !S.map) return;
+  if (!WIDE()) return;
+  if (pop.style.right !== 'auto' || pop.style.bottom !== 'auto' || pop.style.width === 'auto') {
+    pop.style.bottom = 'auto';
+    pop.style.right = 'auto';
+    pop.style.width = '';
+    _popW = pop.offsetWidth;
+    _popH = pop.offsetHeight;
+  }
+  if (!_mcRect) _mcRect = S.map.getContainer().getBoundingClientRect();
+  if (!_popW || !_popH) {
+    _popW = pop.offsetWidth;
+    _popH = pop.offsetHeight;
+  }
+  const pt = S.map.latLngToContainerPoint(S.POPLL);
+  pop.style.left = Math.min(innerWidth - _popW - 10, Math.max(S.SW + 20, _mcRect.left + pt.x - _popW / 2)) + 'px';
+  pop.style.top = Math.min(innerHeight - _popH - 10, Math.max(S.topH + 10, _mcRect.top + pt.y + 24)) + 'px';
+}
+
+export function schedPlacePop() {
+  if (_placePopRaf || !WIDE() || !S.POPLL) return;
+  _placePopRaf = requestAnimationFrame(() => {
+    _placePopRaf = 0;
+    placePop();
+  });
+}
+
+export async function showPop(bi, si) {
+  const seq = ++_popSeq;
+  const ob = typeof bi === 'object' && bi !== null;
+  if (!D.placesExtraLoaded && (!ob || bi.pk)) {
+    try {
+      await ensurePlacesExtra();
+    } catch (e) {}
+    if (seq !== _popSeq) return;
+  }
+
+  const pop = $('#pop');
+  const cards = $('#cards');
+  const map = S.map;
+  if (!pop || !map) return;
+
+  // Capture open state BEFORE modifying classList so S.PREV is never overwritten when switching A -> B
+  const wasOpen = pop.classList.contains('on');
+  if (!wasOpen) {
+    S.PREV = { c: map.getCenter(), z: map.getZoom() };
+  }
+
+  selDn(ob ? null : `${bi}_${si}`);
+  delete pop.dataset.vp;
+
+  let ll;
+  let title;
+  const dayFallbackCc = S.DAY && D.DAYPLAN[S.DAY] ? ctB(D.DAYPLAN[S.DAY].b) : 'fr';
+
+  if (ob) {
+    ll = bi.vp ? bi.v.ll : bi.ll;
+    title = bi.vp ? bi.v.n : bi.n;
+    const cc = bi.cc || (bi.vp && bi.v.cc) || (bi.s && ctOfPlace(bi.s, dayFallbackCc)) || dayFallbackCc;
+    pop.dataset.ctry = cc;
+
+    if (bi.vp) {
+      const v = bi.v;
+      const dk = bi.d || '';
+      pop.dataset.vp = '1';
+      selVp(v.id);
+      const tB =
+        v.t === 'quick'
+          ? '<span class="vp-b vp-q">По пути · 5–15 мин</span>'
+          : '<span class="vp-b vp-o">Дольше / в запас</span>';
+      const dB =
+        v.drn === 'no'
+          ? '<span class="vp-b vp-r">🔴 Дрон нельзя</span>'
+          : '<span class="vp-b vp-y">🟡 Дрон с огранич.</span>';
+      const dayB = dk ? `<span class="vp-b vp-d">${escH(dk)}</span>` : '';
+      const tktHtml = v.tkt ? renderTicketObj(v.tkt, 'cam') : '';
+      const pkObj = vpParkObj(v);
+      const pkHtml = pkObj ? renderParkBox(v.pk, pkObj) : '';
+      const pkBtn =
+        v.pku || v.pk
+          ? `<a class="btn btn-secondary" href="${escAttr(vpParkUrl(v))}" target="_blank" rel="noopener">${svgI('car')}К парковке</a>`
+          : '';
+      const vHost = v.site ? siteHost(v.site) : '';
+      const vSiteLbl = v.sitel || 'Официальный сайт';
+      const siteBtn = v.site
+        ? `<a class="btn btn-secondary" href="${escAttr(v.site)}" target="_blank" rel="noopener" title="${escAttr(vSiteLbl)}${vHost ? ' · ' + escAttr(vHost) : ''}">${svgI('web')}Сайт</a>`
+        : '';
+      pop.innerHTML = `<div class="pic">${svgI('cam', '')}</div><div class="vp-dl"><h3>${escH(v.n)}</h3>${v.en ? `<div class="vp-en">${escH(v.en)}</div>` : ''}<div class="vp-badges">${tB}${dB}${dayB}</div>${tktHtml}${pkHtml}<p><b>Участок:</b> ${escH(v.leg)}</p><p><b>Крюк и подход:</b> ${escH(v.det)}</p><p><b>Зима и свет:</b> ${escH(v.win)}</p><p><b>Камера (A7 IV / Pocket 4P):</b> ${escH(v.cam)}</p><p><b>Дрон Mavic 4 Pro (C2):</b> ${escH(v.drn_t)}</p><div class="hl"><a class="btn btn-secondary" href="${escAttr(vpMapUrl(v))}" target="_blank" rel="noopener">${svgI('pin')}Google Maps</a>${pkBtn}${siteBtn}</div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
+    } else if (bi.xf) {
+      const xMap = bi.u || gSearchU(String(bi.n || '').replace(/^Пересадка\s*·\s*/, ''));
+      pop.innerHTML = `<div class="pic">${svgI('xf', '')}</div><div class="pop-main"><h3>${escH(bi.n)}</h3><p class="pop-meta"><b>${escH(bi.d)}</b> · <span class="drv">${escH(bi.dr)}</span></p><p class="pop-desc">${escH(bi.ds)}</p><div class="hl"><a class="btn btn-secondary" href="${escAttr(xMap)}" target="_blank" rel="noopener">${svgI('pin')}На карте</a></div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
+    } else {
+      const pki = getParkData(bi.s, ll);
+      const pkData =
+        bi.p != null || bi.paid != null
+          ? {
+              n: (pki && pki.n) || bi.dr || bi.n,
+              p: bi.p,
+              paid: bi.paid,
+              note: bi.note || (pki && pki.note),
+              u: bi.u || (pki && pki.u),
+              q: bi.q || (pki && pki.q)
+            }
+          : pki;
+      const pkTitle = (pkData && pkData.n) || bi.n || 'Парковка';
+      title = pkTitle;
+      const pkQ = (pkData && pkData.q) || bi.q || pkTitle;
+      const pkUrl = bi.u || (pkData && pkData.u) || gSearchU(pkQ);
+      const gNav = gDirU(pkQ);
+      const subMeta =
+        bi.dr && bi.dr !== pkTitle && !pkTitle.includes(bi.dr)
+          ? bi.dr
+          : bi.s
+            ? nm(bi.s)
+            : 'Парковка';
+      const pkBox =
+        pkData && (pkData.p || pkData.paid != null || pkData.note)
+          ? renderParkBox(ll, pkData, 'Тариф парковки')
+          : '';
+      const descTxt = bi.near && pkBox ? `Парковка для: ${bi.near}.` : bi.ds;
+      pop.innerHTML = `<div class="pic">${svgI('pkg', '')}</div><div class="pop-main"><h3>${escH(pkTitle)}</h3><p class="pop-meta"><b>${escH(bi.d)}</b> · <span class="drv">${escH(subMeta)}</span></p>${pkBox}<p class="pop-desc">${escH(descTxt)}</p><div class="hl"><a class="btn btn-secondary" href="${escAttr(gNav)}" target="_blank" rel="noopener">${svgI('car')}Навигатор</a><a class="btn btn-secondary" href="${escAttr(pkUrl)}" target="_blank" rel="noopener">${svgI('pin')}На карте</a></div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
+    }
+  } else {
+    const b = D.B[bi];
+    const s = b.all[si];
+    const en = si < b.en.length;
+    ll = [s[1], s[2]];
+    title = nm(s[0]);
+    pop.dataset.ctry = ctP(s, bi);
+    const pk = D.PARK[s[0]];
+    const pki = getParkData(s[0], pk);
+    const isFood = s[3] === 'fod' || s[3] === 'cof';
+    const siteAudit = D.SITE && D.SITE[s[0]];
+    const siteMenu = D.MENU && D.MENU[s[0]];
+    const site = siteAudit || siteMenu || '';
+    const siteMeta = (D.SITE_LABEL && D.SITE_LABEL[s[0]]) || 'Официальный сайт';
+    const siteLbl = isFood || (!siteAudit && siteMenu) ? 'Сайт / меню' : 'Сайт';
+    const d = D.DESC[s[0]];
+    const pr = D.PRICE[s[0]];
+    let body = '';
+    body += renderTicket(s[0], pr, !!(pk || pki), s[3]);
+    body += renderParkBox(pk, pki);
+    if (d) {
+      body += `<p class="pop-desc">${d[1]}</p>`;
+      if (d[2]) body += `<p class="pop-tip"><b>Интересно:</b> ${d[2]}</p>`;
+    }
+    const pkHref =
+      (pki && pki.u) ||
+      (pki && pki.q
+        ? gSearchU(pki.q)
+        : pki && pki.n
+          ? gSearchU(pki.n)
+          : pk
+            ? gSearchU('Parking ' + s[0])
+            : '');
+    const navBtn = pkHref
+      ? `<a class="btn btn-secondary" href="${escAttr(pkHref)}" target="_blank" rel="noopener">${svgI('car')}К парковке</a>`
+      : '';
+    const host = site ? siteHost(site) : '';
+    const siteBtn = site
+      ? `<a class="btn btn-secondary" href="${escAttr(site)}" target="_blank" rel="noopener" title="${escAttr(siteMeta)}${host ? ' · ' + escAttr(host) : ''}" aria-label="${escAttr(siteMeta)}${host ? ' ' + escAttr(host) : ''}">${svgI('web')}${siteLbl}</a>`
+      : '';
+    pop.innerHTML = `<div class="pic">${svgI(s[3], '')}</div><div class="pop-main"><h3>${escH(title)}</h3><p class="pop-meta"><b>${escH(s[4])}</b> · <span class="drv">${escH(s[5])}</span></p>${body}<p class="pop-base">${en ? 'по дороге в' : 'база'}: ${escH(b.n)}</p><div class="hl"><a class="btn btn-secondary" href="${escAttr(gm(s))}" target="_blank" rel="noopener">${svgI('pin')}Google Maps</a>${navBtn}${siteBtn}</div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
+  }
+
+  if (S.SELT) map.removeLayer(S.SELT);
+  S.SELT = L.tooltip({
+    permanent: true,
+    direction: 'right',
+    offset: [16, 0],
+    className: 'lb ls sel'
+  })
+    .setLatLng(ll)
+    .setContent(title)
+    .addTo(map);
+  schedDeclutter();
+
+  S.POPLL = ll;
+  if (wasOpen && !RM()) {
+    pop.classList.remove('on');
+    void pop.offsetWidth;
+  }
+  pop.classList.add('on');
+  const closeBtn = pop.querySelector('.x');
+  if (closeBtn) closeBtn.onclick = closePop;
+
+  const W = innerWidth;
+  const H = innerHeight;
+  let cx;
+  let cy;
+  _mcRect = map.getContainer().getBoundingClientRect();
+
+  if (WIDE()) {
+    pop.style.bottom = 'auto';
+    pop.style.width = '';
+    pop.style.right = 'auto';
+    _popW = pop.offsetWidth;
+    _popH = pop.offsetHeight;
+    const l = S.SW + 20;
+    cx = (l + W) / 2;
+    cy = Math.max(S.topH + 40, (S.topH + H) / 2 - (_popH + 26) / 2);
+  } else {
+    const pr = applyMobilePopPosition(pop);
+    cx = W / 2;
+    cy = (S.topH + pr.top) / 2;
+  }
+
+  const z = Math.max(map.getZoom(), 14);
+  const p = map.project(S.POPLL, z).subtract([cx - _mcRect.left - _mcRect.width / 2, cy - _mcRect.top - _mcRect.height / 2]);
+  map.stop();
+  if (RM()) {
+    map.setView(map.unproject(p, z), z, { animate: false });
+  } else {
+    map.flyTo(map.unproject(p, z), z, { duration: 0.8, easeLinearity: 0.25 });
+  }
+  placePop();
+}
+
+export function hidePop() {
+  const pop = $('#pop');
+  selDn(null);
+  if (pop) {
+    delete pop.dataset.vp;
+    pop.classList.remove('on');
+    pop.style.left = '';
+    pop.style.right = '';
+    pop.style.top = '';
+    pop.style.bottom = '';
+    pop.style.width = '';
+  }
+  S.POPLL = null;
+  S.PREV = null;
+  _popW = 0;
+  _popH = 0;
+  if (S.SELT && S.map) {
+    S.map.removeLayer(S.SELT);
+    S.SELT = null;
+  }
+}
+
+export function closePop() {
+  const pv = S.PREV;
+  hidePop();
+  if (pv && S.map) {
+    S.map.stop();
+    if (RM()) S.map.setView(pv.c, pv.z, { animate: false });
+    else S.map.flyTo(pv.c, pv.z, { duration: 0.7, easeLinearity: 0.25 });
+  }
+}
