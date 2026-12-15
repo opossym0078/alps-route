@@ -41,7 +41,7 @@ jobs:
             keytool -genkeypair -v -keystore app.keystore -storetype PKCS12 \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -alias "$K_ALIAS" -storepass "$KS_PASS" -keypass "$K_PASS" \
-              -dname "CN=Alps Route, OU=Travel, O=Personal, C=RU"
+              -dname "CN=Eurotour, OU=Travel, O=Personal, C=RU"
           fi
           echo "KS_PASS=$KS_PASS" >> "$GITHUB_ENV"
           echo "K_ALIAS=$K_ALIAS" >> "$GITHUB_ENV"
@@ -51,11 +51,11 @@ jobs:
         run: |
           set -e
           if [ ! -f index.html ]; then echo "::error::Не нашёл index.html"; ls -la; exit 1; fi
-          mkdir -p _site && cp index.html sw.js manifest.webmanifest icon-*.png _site/
+          mkdir -p _site && cp index.html sw.js manifest.webmanifest favicon.ico icon-*.png _site/
 
           A=android/app/src/main
           mkdir -p $A/java/eu/route/alps $A/assets/www $A/res/values $A/res/values-night $A/res/mipmap-xxxhdpi $A/res/mipmap-anydpi-v26
-          cp index.html sw.js manifest.webmanifest icon-*.png $A/assets/www/
+          cp index.html sw.js manifest.webmanifest favicon.ico icon-*.png $A/assets/www/
           cp icon-512.png $A/res/mipmap-xxxhdpi/ic_launcher.png
           cp icon-512.png $A/res/mipmap-xxxhdpi/ic_launcher_bg.png
           cat > $A/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF'
@@ -73,7 +73,7 @@ jobs:
           dependencyResolutionManagement {
               repositories { google(); mavenCentral() }
           }
-          rootProject.name = 'AlpsRoute'
+          rootProject.name = 'Eurotour'
           include ':app'
           EOF
 
@@ -132,7 +132,7 @@ jobs:
               <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
               <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
               <application
-                  android:label="Alps"
+                  android:label="Eurotour"
                   android:icon="@mipmap/ic_launcher"
                   android:theme="@style/AppTheme"
                   android:allowBackup="true"
@@ -218,7 +218,7 @@ jobs:
           public class MainActivity extends Activity {
               static final String HOST = "appassets.androidplatform.net";
               static final String START = "https://" + HOST + "/index.html";
-              static final String TILE_UA = "AlpsRoute/1.0 (Android; personal trip map)";
+              static final String TILE_UA = "Eurotour/1.0 (Android; personal trip map)";
               static final Pattern TILE_PNG = Pattern.compile("/(\\d+)/(\\d+)/(\\d+)(?:@2x)?\\.png$");
               static final Pattern TILE_ESRI = Pattern.compile("/tile/(\\d+)/(\\d+)/(\\d+)$");
               WebView wv;
@@ -250,6 +250,7 @@ jobs:
                   if (p.endsWith(".json")) return "application/json";
                   if (p.endsWith(".css")) return "text/css";
                   if (p.endsWith(".png")) return "image/png";
+                  if (p.endsWith(".ico")) return "image/x-icon";
                   if (p.endsWith(".svg")) return "image/svg+xml";
                   return "application/octet-stream";
               }
@@ -408,7 +409,7 @@ jobs:
                       }
                       return v.onApplyWindowInsets(ins);
                   });
-                  wv.addJavascriptInterface(new Bridge(), "ALPSApp");
+                  wv.addJavascriptInterface(new Bridge(), "EurotourApp");
                   WebSettings s = wv.getSettings();
                   s.setJavaScriptEnabled(true);
                   s.setDomStorageEnabled(true);
@@ -417,7 +418,7 @@ jobs:
                   s.setAllowFileAccess(false);
                   s.setAllowContentAccess(false);
                   s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-                  s.setUserAgentString(s.getUserAgentString() + " ALPSApp");
+                  s.setUserAgentString(s.getUserAgentString() + " EurotourApp");
 
                   ServiceWorkerController.getInstance().setServiceWorkerClient(new ServiceWorkerClient() {
                       @Override
@@ -505,14 +506,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp android/app/build/outputs/apk/release/app-release.apk Alps.apk
-          gh release create "v${{ github.run_number }}" Alps.apk -R "${{ github.repository }}" \
-            --title "Alps · сборка ${{ github.run_number }}" --notes "Альпийский Гранд-тур v3: 7 стран (20 янв – 8 фев 2027). Установите Alps.apk на телефон." --latest
+          cp android/app/build/outputs/apk/release/app-release.apk Eurotour.apk
+          gh release create "v${{ github.run_number }}" Eurotour.apk -R "${{ github.repository }}" \
+            --title "Eurotour · сборка ${{ github.run_number }}" --notes "Eurotour: 7 стран (20 янв – 8 фев 2027). Установите Eurotour.apk на телефон." --latest
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Alps-apk
-          path: Alps.apk
+          name: Eurotour-apk
+          path: Eurotour.apk
 
       - uses: actions/upload-pages-artifact@v3
         with:

@@ -1,8 +1,8 @@
-// Альпийский Гранд-тур v3 · офлайн-режим
-const V='alps-shell-v9',RT='tiles-rt',PRE='tiles-pre',MAX=7500;
-const SHELL=['./','./index.html','./manifest.webmanifest','./icon-192.png','./icon-512.png','./icon-180.png'];
+// Eurotour · офлайн-режим
+const V='eurotour-shell-v10',RT='tiles-rt',PRE='tiles-pre',MAX=7500;
+const SHELL=['./','./index.html','./manifest.webmanifest','./favicon.ico','./icon-32.png','./icon-192.png','./icon-512.png','./icon-180.png'];
 self.addEventListener('install',e=>{e.waitUntil(caches.open(V).then(c=>c.addAll(SHELL)).then(()=>self.skipWaiting()))});
-self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k.startsWith('alps-shell')&&k!==V).map(k=>caches.delete(k)))).then(()=>self.clients.claim()))});
+self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>(k.startsWith('alps-shell')||k.startsWith('eurotour-shell'))&&k!==V).map(k=>caches.delete(k)))).then(()=>self.clients.claim()))});
 const tileKey=u=>{
   const h=u.hostname;
   if(/arcgisonline\.com$/.test(h)){const m=u.pathname.match(/\/tile\/(\d+)\/(\d+)\/(\d+)/);const st=/Imagery/.test(u.pathname)?'sat':/Topo/.test(u.pathname)?'etopo':'esri';return m?{st,z:m[1],x:m[3],y:m[2],id:`https://t.local/${st}/${m[1]}/${m[3]}/${m[2]}`}:null}

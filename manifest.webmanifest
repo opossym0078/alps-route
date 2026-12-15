@@ -1,7 +1,8 @@
 {
-  "name": "Альпы и Будапешт · 20 янв – 8 фев 2027",
-  "short_name": "Alps",
-  "description": "Альпийский Гранд-тур v3: 7 стран (FR · DE · CH · LI · AT · IT · HU), авто 12 сут. и 3 поезда, карта по дням, парковки, справочник, чеклист и офлайн-режим",
+  "id": "./",
+  "name": "Eurotour · 20 янв – 8 фев 2027",
+  "short_name": "Eurotour",
+  "description": "Eurotour: 7 стран (FR · DE · CH · LI · AT · IT · HU), авто 12 сут. и 3 поезда, карта по дням, парковки, справочник, чеклист и офлайн-режим",
   "lang": "ru",
   "start_url": "./",
   "scope": "./",
@@ -26,12 +27,14 @@
     {
       "src": "icon-192.png",
       "sizes": "192x192",
-      "type": "image/png"
+      "type": "image/png",
+      "purpose": "any"
     },
     {
       "src": "icon-512.png",
       "sizes": "512x512",
-      "type": "image/png"
+      "type": "image/png",
+      "purpose": "any"
     },
     {
       "src": "icon-512.png",
