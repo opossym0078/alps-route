@@ -270,6 +270,31 @@ jobs:
                       || host.endsWith("arcgisonline.com");
               }
 
+              static final int MAX_TILES = 7500;
+              static final java.util.concurrent.atomic.AtomicInteger tileWrites = new java.util.concurrent.atomic.AtomicInteger(0);
+
+              void trimTilesAsync() {
+                  new Thread(() -> {
+                      try {
+                          java.util.ArrayList<File> all = new java.util.ArrayList<>();
+                          collectFiles(tileDir, all);
+                          if (all.size() <= MAX_TILES) return;
+                          java.util.Collections.sort(all, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+                          int del = all.size() - MAX_TILES;
+                          for (int i = 0; i < del; i++) all.get(i).delete();
+                      } catch (Exception ignored) {}
+                  }).start();
+              }
+
+              static void collectFiles(File dir, java.util.List<File> out) {
+                  File[] fs = dir.listFiles();
+                  if (fs == null) return;
+                  for (File f : fs) {
+                      if (f.isDirectory()) collectFiles(f, out);
+                      else out.add(f);
+                  }
+              }
+
               WebResourceResponse handleTile(Uri u) {
                   String host = u.getHost();
                   String path = u.getPath();
@@ -318,6 +343,7 @@ jobs:
                               File parent = f.getParentFile();
                               if (parent != null) parent.mkdirs();
                               try (FileOutputStream fos = new FileOutputStream(f)) { fos.write(bytes); } catch (IOException ignored) {}
+                              if (tileWrites.incrementAndGet() % 100 == 0) trimTilesAsync();
                           }
                           return new WebResourceResponse(ct, null, 200, "OK", cors, new ByteArrayInputStream(bytes));
                       }
@@ -450,8 +476,13 @@ jobs:
               @Override
               public void onBackPressed() {
                   wv.evaluateJavascript(
-                      "(function(){try{if(document.querySelector('#sheet.on')){closeSheet();return 1}" +
-                      "if(document.querySelector('#pop.on')){closePop();return 1}}catch(e){}return 0})()",
+                      "(function(){try{" +
+                      "if(document.querySelector('#sheet.on')){closeSheet();return 1}" +
+                      "if(document.querySelector('#pop.on')){closePop();return 1}" +
+                      "if(typeof DAY!=='undefined'&&DAY){exitDay(DAYPLAN[DAY].b+1);return 1}" +
+                      "if(typeof LEGM!=='undefined'&&LEGM){exitLeg(Math.min(LEGM,B.length));return 1}" +
+                      "if(typeof cur!=='undefined'&&cur>0){goCard(0);return 1}" +
+                      "}catch(e){}return 0})()",
                       v -> { if (!"1".equals(v)) finish(); });
               }
 
@@ -476,7 +507,7 @@ jobs:
         run: |
           cp android/app/build/outputs/apk/release/app-release.apk Alps.apk
           gh release create "v${{ github.run_number }}" Alps.apk -R "${{ github.repository }}" \
-            --title "Alps · сборка ${{ github.run_number }}" --notes "Альпийский Гранд-тур (20 янв – 8 фев 2027). Установите Alps.apk на телефон." --latest
+            --title "Alps · сборка ${{ github.run_number }}" --notes "Альпийский Гранд-тур v3: 7 стран (20 янв – 8 фев 2027). Установите Alps.apk на телефон." --latest
 
       - uses: actions/upload-artifact@v4
         with:

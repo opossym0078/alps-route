@@ -1,13 +1,27 @@
 {
-  "name": "Альпы · 20 янв – 8 фев 2027",
+  "name": "Альпы и Будапешт · 20 янв – 8 фев 2027",
   "short_name": "Alps",
-  "description": "Альпийский Гранд-тур: 6 стран, поезда и авто, карта по дням, парковки, пешие маршруты и офлайн-режим",
+  "description": "Альпийский Гранд-тур v3: 7 стран (FR · DE · CH · LI · AT · IT · HU), авто 12 сут. и 3 поезда, карта по дням, парковки, справочник, чеклист и офлайн-режим",
   "lang": "ru",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "background_color": "#efebe8",
   "theme_color": "#2663a8",
+  "shortcuts": [
+    {
+      "name": "Сегодня на карте",
+      "short_name": "Сегодня",
+      "url": "./?go=today",
+      "icons": [{ "src": "icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Брони и чеклист",
+      "short_name": "Брони",
+      "url": "./?go=book",
+      "icons": [{ "src": "icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ],
   "icons": [
     {
       "src": "icon-192.png",
