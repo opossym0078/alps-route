@@ -157,7 +157,7 @@ export function dayCard(k) {
   const wup = WALK_DAY_UP(k);
   const wkmS = wkm >= 0.3 ? wkm.toFixed(1).replace('.', ',') : '';
   const dk = !r.km || p.walk === 1;
-  const isBus = p.mode === 'bus' || k === '8.02';
+  const isBus = p.mode === 'bus';
   const isTrn = p.mode === 'trn' || isBus;
   const wmin =
     wkm > 0
@@ -263,7 +263,15 @@ export function selectDay(k, anim = true) {
   const st = stopsOf(k);
   const r = D.DAYR[k];
   const lf = D.LIFT.filter(l => l.d === k);
-  const lls = [...st.map(s => s.ll), ...dayPts(r), ...lf.flatMap(l => l.c)];
+  const wk = D.WALK.filter(w => w.d === k);
+  const xf = D.XFER[k] || [];
+  const lls = [
+    ...st.map(s => s.ll),
+    ...dayPts(r),
+    ...lf.flatMap(l => l.c),
+    ...wk.flatMap(w => w.c),
+    ...xf.map(x => x.ll)
+  ];
   fly(L.latLngBounds(lls), 15, anim);
 }
 

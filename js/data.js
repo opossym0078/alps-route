@@ -339,15 +339,15 @@ export function stopsOf(k) {
     .filter(Boolean);
 }
 
-export const WALK_DAY_KM = k => D.WALK.filter(w => w.d === k).reduce((a, w) => a + w.km, 0);
+export const WALK_DAY_KM = k => D.WALK.filter(w => w.d === k).reduce((a, w) => a + (w.km || 0), 0);
 export const WALK_DAY_UP = k => D.WALK.filter(w => w.d === k && (w.up || 0) > 50).reduce((a, w) => a + w.up, 0);
 
 export function liftLabel(lf) {
   if (!lf) return '';
   const base = String(lf.t || '');
   if (/[↑↓]/.test(base)) return base;
-  if (lf.up) return `${base} · ↑${lf.up} м`;
-  if (lf.dn) return `${base} · ↓${lf.dn} м`;
+  if (lf.up > 0) return `${base} · ↑${lf.up} м`;
+  if (lf.dn > 0) return `${base} · ↓${lf.dn} м`;
   return base;
 }
 

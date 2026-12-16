@@ -32,6 +32,9 @@ import { schedDeclutter } from './declutter.js';
 const DIR_MAP = { l: 'left', r: 'right', t: 'top', b: 'bottom' };
 const ZI = 12;
 const PARK_DEDUP_KM = 0.12;
+const XFER_HUB_KM = 0.06;
+const HUB_ICONS = new Set(['trn', 'car', 'bus', 'pln', 'cbl']);
+const BOAT_COL = () => (DARK() ? '#58c4dc' : '#0e7490');
 
 let _drwId = 0;
 let _drwOff = null;
@@ -56,6 +59,7 @@ export function trimSegGroup(t) {
   const u = cp.length >= 2 ? cp : raw;
   if (t.cas) t.cas.setLatLngs(u);
   if (t.subs) t.subs.forEach(s => s.pl.setLatLngs(sliceTrim(raw, s.a, s.b, tr)));
+  if (t.ov) t.ov.setLatLngs(u);
   if (t.pls) t.pls.forEach(pl => pl.setLatLngs(u));
 }
 
@@ -63,7 +67,7 @@ export function retrimRoutes() {
   S.TRIMS.forEach(trimSegGroup);
 }
 
-export function DRAW(cs, fs, anim = true) {
+export function DRAW(cs, fs, anim = true, ov = null) {
   const map = S.map;
   if (!map) return;
   if (_drwOff) {
@@ -80,7 +84,8 @@ export function DRAW(cs, fs, anim = true) {
   }
   cs = (cs || []).filter(p => p && p._path);
   fs = (fs || []).filter(p => p && p._path);
-  const all = [...cs, ...fs];
+  ov = (ov || []).filter(p => p && p._path);
+  const all = [...cs, ...fs, ...ov];
   const id = ++_drwId;
   if (!all.length) return;
   if (!anim || !S.FLY_ANIM || RM()) {
@@ -166,6 +171,14 @@ export function DRAW(cs, fs, anim = true) {
       };
       seq(Ec);
       seq(Ef);
+      if (ov.length) {
+        const Eo = ov.map(p => p._path).filter(e => e && e.isConnected);
+        finTms.push(
+          setTimeout(() => {
+            Eo.forEach(e => e.isConnected && e.classList.remove('drw-h'));
+          }, D_MS + 40)
+        );
+      }
       map.once('zoomstart', finishNow);
     });
   };
@@ -336,11 +349,24 @@ export function initMap() {
 
   const zIco = () => {
     const c = map.getContainer();
-    const on = map.getZoom() >= ZI;
-    if (c.classList.contains('zi') !== on) {
-      c.classList.toggle('zi', on);
-      schedDeclutter(0);
+    const z = map.getZoom();
+    const on12 = z >= ZI;
+    const on13 = z >= 13;
+    const on14 = z >= 14;
+    let ch = false;
+    if (c.classList.contains('zi') !== on12) {
+      c.classList.toggle('zi', on12);
+      ch = true;
     }
+    if (c.classList.contains('z13') !== on13) {
+      c.classList.toggle('z13', on13);
+      ch = true;
+    }
+    if (c.classList.contains('z14') !== on14) {
+      c.classList.toggle('z14', on14);
+      ch = true;
+    }
+    if (ch) schedDeclutter(0);
   };
 
   map.on('zoomend', () => {
@@ -505,11 +531,135 @@ export function selVp(id) {
 }
 
 export function selDn(k) {
-  document.querySelectorAll('.dn.sel').forEach(e => e.classList.remove('sel'));
+  document.querySelectorAll('.dn.sel,.xf.sel').forEach(e => e.classList.remove('sel'));
   selVp(null);
   if (k != null) {
-    const e = document.querySelector(`.dn[data-i="${k}"]`);
+    const e = document.querySelector(`.dn[data-i="${k}"],.xf[data-i="${k}"]`);
     if (e) e.classList.add('sel');
+  }
+}
+
+// Unified route segment renderer supporting car, rail, metro, bus & xfer kinds
+function addStyledSeg(sg, fallbackCc, { lyrRoute, rOpt, on, hi, past, cls, casL, fgL, ovL }) {
+  const kind = sg.kind || '';
+  if (kind === 'xfer') {
+    const pw = hi
+      ? L.polyline(sg.p, {
+          ...rOpt,
+          color: CAS(),
+          weight: on ? 6.5 : 4.5,
+          opacity: 0.9,
+          interactive: false,
+          lineJoin: 'round',
+          lineCap: 'round'
+        }).addTo(lyrRoute)
+      : null;
+    const subs =
+      hi && !past
+        ? segCountrySlices(sg, fallbackCc).map(s => ({
+            a: s.a,
+            b: s.b,
+            pl: L.polyline(s.p, {
+              ...rOpt,
+              color: CC(s.c),
+              weight: on ? 3 : 2.2,
+              dashArray: '3 6',
+              interactive: false,
+              lineJoin: 'round',
+              lineCap: 'round'
+            }).addTo(lyrRoute)
+          }))
+        : [
+            {
+              a: 0,
+              b: sg.p.length - 1,
+              pl: L.polyline(sg.p, {
+                ...rOpt,
+                color: S.GREY,
+                weight: on ? 3 : 2,
+                dashArray: '3 6',
+                opacity: hi ? 0.65 : 0.75,
+                interactive: false,
+                lineJoin: 'round',
+                lineCap: 'round'
+              }).addTo(lyrRoute)
+            }
+          ];
+    if (on && (sg.ts || sg.te)) {
+      S.TRIMS.push({ raw: sg.p, cas: pw, subs, ts: sg.ts ? 11 : 0, te: sg.te ? 11 : 0 });
+    }
+    return;
+  }
+
+  const isMetro = kind === 'metro';
+  const isBus = kind === 'bus';
+  const casW = on ? (isMetro || isBus ? 9.5 : 10) : 7;
+  const fgW = on ? (isMetro ? 4.6 : isBus ? 4.8 : 5.5) : hi ? 3.5 : 3;
+  const dash = on && isBus ? '12 4' : null;
+
+  const pw = hi
+    ? L.polyline(sg.p, {
+        ...rOpt,
+        color: CAS(),
+        weight: casW,
+        interactive: false,
+        lineJoin: 'round',
+        className: cls
+      }).addTo(lyrRoute)
+    : null;
+
+  let subs;
+  let prs;
+  if (hi && !past) {
+    subs = segCountrySlices(sg, fallbackCc).map(s => ({
+      a: s.a,
+      b: s.b,
+      pl: L.polyline(s.p, {
+        ...rOpt,
+        color: CC(s.c),
+        weight: fgW,
+        dashArray: dash,
+        interactive: false,
+        lineJoin: 'round',
+        className: cls
+      }).addTo(lyrRoute)
+    }));
+    prs = subs.map(s => s.pl);
+  } else {
+    prs = [
+      L.polyline(sg.p, {
+        ...rOpt,
+        color: S.GREY,
+        weight: fgW,
+        dashArray: dash,
+        opacity: hi ? 0.6 : 0.75,
+        interactive: false,
+        lineJoin: 'round',
+        className: cls
+      }).addTo(lyrRoute)
+    ];
+    subs = prs.map(pl => ({ a: 0, b: sg.p.length - 1, pl }));
+  }
+
+  let ov = null;
+  if (on && isMetro) {
+    ov = L.polyline(sg.p, {
+      ...rOpt,
+      color: DARK() ? '#1c1917' : '#fff',
+      weight: 1.5,
+      opacity: 0.75,
+      dashArray: '4 5',
+      interactive: false,
+      lineJoin: 'round',
+      className: cls
+    }).addTo(lyrRoute);
+  }
+
+  if (pw && casL) casL.push(pw);
+  if (fgL) fgL.push(...prs);
+  if (ov && ovL) ovL.push(ov);
+  if (on && (sg.ts || sg.te)) {
+    S.TRIMS.push({ raw: sg.p, cas: pw, subs, ov, ts: sg.ts ? 11 : 0, te: sg.te ? 11 : 0 });
   }
 }
 
@@ -524,6 +674,7 @@ export function render(anim = true) {
   S.TRIMS = [];
 
   const act = S.cur > 0 ? D.B[S.cur - 1] : null;
+  const mergedEnIdx = new Set();
 
   [...D.B]
     .sort((a, b) => (a === act) - (b === act))
@@ -537,92 +688,73 @@ export function render(anim = true) {
       const cls = on ? 'drw-h' : '';
       const casL = [];
       const fgL = [];
+      const ovL = [];
       const rOpt = on ? {} : { renderer: rdStatic };
 
       segs.forEach(sg => {
-        const pw = hi
-          ? L.polyline(sg.p, {
-              ...rOpt,
-              color: CAS(),
-              weight: on ? 10 : 7,
-              interactive: false,
-              lineJoin: 'round',
-              className: cls
-            }).addTo(lyrRoute)
-          : null;
-        let subs;
-        let prs;
-        if (hi && !past) {
-          subs = segCountrySlices(sg, ctB(li)).map(s => ({
-            a: s.a,
-            b: s.b,
-            pl: L.polyline(s.p, {
-              ...rOpt,
-              color: CC(s.c),
-              weight: on ? 5.5 : 3.5,
-              interactive: false,
-              lineJoin: 'round',
-              className: cls
-            }).addTo(lyrRoute)
-          }));
-          prs = subs.map(s => s.pl);
-        } else {
-          prs = [
-            L.polyline(sg.p, {
-              ...rOpt,
-              color: S.GREY,
-              weight: on ? 5.5 : hi ? 3.5 : 3,
-              opacity: hi ? 0.6 : 0.75,
-              interactive: false,
-              lineJoin: 'round',
-              className: cls
-            }).addTo(lyrRoute)
-          ];
-          subs = prs.map(pl => ({ a: 0, b: sg.p.length - 1, pl }));
-        }
-        if (pw) casL.push(pw);
-        fgL.push(...prs);
-        if (on && (sg.ts || sg.te)) {
-          S.TRIMS.push({ raw: sg.p, cas: pw, subs, ts: sg.ts ? 10 : 0, te: sg.te ? 10 : 0 });
-        }
+        addStyledSeg(sg, ctB(li), { lyrRoute, rOpt, on, hi, past, cls, casL, fgL, ovL });
       });
 
       if (on) {
-        DRAW(casL, fgL, anim);
+        DRAW(casL, fgL, anim, ovL);
         const xfs = (!Array.isArray(b.route) && b.route.xf) || [];
         const d0 = b.days[0] && b.days[0].d;
         const dayXfers = (d0 && D.XFER[d0]) || [];
-        // Render ALL Leg View transfer rings visibly (do NOT suppress near b.en hubs!)
+        // Render ALL Leg View transfer rings at zIndexOffset 2200; merge duplicate station .sm hubs <= 60 m
         xfs.forEach(item => {
           const ll = Array.isArray(item) ? [item[0], item[1]] : item.ll;
           if (!ll) return;
-          const matchXf = dayXfers.find(x => x.ll && hv(ll, x.ll) < 0.35);
+          let matchXf = null;
+          let bestXfD = 0.35;
+          dayXfers.forEach(x => {
+            if (!x || !x.ll) return;
+            const d = hv(ll, x.ll);
+            if (d < bestXfD) {
+              bestXfD = d;
+              matchXf = x;
+            }
+          });
+          let hubEn = null;
+          let bestEnD = XFER_HUB_KM;
+          b.en.forEach((s, si) => {
+            if (mergedEnIdx.has(si) || !HUB_ICONS.has(s[3] || '')) return;
+            const d = hv(ll, [s[1], s[2]]);
+            if (d <= bestEnD) {
+              bestEnD = d;
+              hubEn = { bi: li, si, s, n: s[0] };
+            }
+          });
+          if (hubEn) mergedEnIdx.add(hubEn.si);
           const cc =
             (!Array.isArray(item) && item.cc) ||
             (matchXf && matchXf.cc) ||
             ccForCoord(ll, segs, dayXfers, ctB(li));
-          const hasEnStop = b.en.some(s => hv(ll, [s[1], s[2]]) < 0.12);
+          const diAttr = hubEn ? ` data-i="${hubEn.bi}_${hubEn.si}"` : '';
           const m = L.marker(ll, {
             icon: L.divIcon({
               className: '',
-              html: `<div class="xf" style="--cc:var(--c-${cc})"></div>`,
-              iconSize: [12, 12],
-              iconAnchor: [6, 6]
+              html: `<div class="xf"${diAttr} style="--cc:var(--c-${cc})"></div>`,
+              iconSize: [16, 16],
+              iconAnchor: [8, 8]
             }),
-            zIndexOffset: 1200,
-            interactive: !!matchXf && !hasEnStop
+            zIndexOffset: 2200,
+            interactive: true
           }).addTo(lyrSights);
-          if (matchXf && !hasEnStop) {
+          if (hubEn) {
+            m.bindTooltip(nm(hubEn.n), { permanent: true, direction: 'right', offset: [11, 0], className: 'lb ls' });
+          }
+          if (matchXf || hubEn) {
             m.on('click', e => {
               L.DomEvent.stop(e);
               showPop({
                 xf: 1,
-                n: 'Пересадка · ' + matchXf.n,
-                ll: matchXf.ll,
-                d: d0,
-                dr: matchXf.d,
-                ds: matchXf.ds,
-                u: matchXf.u,
+                n: 'Пересадка · ' + ((matchXf && matchXf.n) || nm(hubEn.n)),
+                ll: (matchXf && matchXf.ll) || ll,
+                d: d0 || (hubEn && hubEn.s[4]) || '',
+                dr: (matchXf && matchXf.d) || (hubEn && hubEn.s[5]) || 'Пересадочный узел',
+                ds: (matchXf && matchXf.ds) || '',
+                u: matchXf && matchXf.u,
+                hub: hubEn,
                 cc
               });
             });
@@ -651,6 +783,7 @@ export function render(anim = true) {
   D.B.forEach((b, i) => {
     const on = act === b;
     b.all.forEach((s, j) => {
+      if (on && S.LEG && mergedEnIdx.has(j)) return;
       const ll = [s[1], s[2]];
       if (on && (i === 0 || (S.LEG ? j < b.en.length : j >= b.en.length || ownB(s, i)))) {
         if ((j >= b.en.length || i === 0) && !S.LEG) {
@@ -755,35 +888,14 @@ export function renderEndLeg(anim = true) {
   );
 
   const sg8 = daySegs(D.DAYR[dk]);
-  const segs = sg8.length ? sg8 : [{ p: [lastBase.ll, D.AIR_OUT], cs: [[cc, 0, 1]] }];
+  const segs = sg8.length ? sg8 : [{ p: [lastBase.ll, D.AIR_OUT], cs: [[cc, 0, 1]], kind: 'bus' }];
   const casL = [];
   const fgL = [];
+  const ovL = [];
   segs.forEach(sg => {
-    const pw = L.polyline(sg.p, {
-      color: CAS(),
-      weight: 10,
-      interactive: false,
-      lineJoin: 'round',
-      className: 'drw-h'
-    }).addTo(lyrRoute);
-    const subs = segCountrySlices(sg, cc).map(s => ({
-      a: s.a,
-      b: s.b,
-      pl: L.polyline(s.p, {
-        color: CC(s.c),
-        weight: 5.5,
-        interactive: false,
-        lineJoin: 'round',
-        className: 'drw-h'
-      }).addTo(lyrRoute)
-    }));
-    casL.push(pw);
-    fgL.push(...subs.map(s => s.pl));
-    if (sg.ts || sg.te) {
-      S.TRIMS.push({ raw: sg.p, cas: pw, subs, ts: sg.ts ? 10 : 0, te: sg.te ? 10 : 0 });
-    }
+    addStyledSeg(sg, cc, { lyrRoute, rOpt: {}, on: true, hi: true, past: false, cls: 'drw-h', casL, fgL, ovL });
   });
-  DRAW(casL, fgL, anim);
+  DRAW(casL, fgL, anim, ovL);
 
   // Budapest base marker
   const hh = 32;
@@ -834,11 +946,11 @@ export function renderEndLeg(anim = true) {
     const m = L.marker(x.ll, {
       icon: L.divIcon({
         className: '',
-        html: `<div class="xf${x.sh ? ' sh' : ''}" style="--cc:var(--c-${xcc})"></div>`,
-        iconSize: [12, 12],
-        iconAnchor: [6, 6]
+        html: `<div class="xf" style="--cc:var(--c-${xcc})"></div>`,
+        iconSize: [16, 16],
+        iconAnchor: [8, 8]
       }),
-      zIndexOffset: 1200
+      zIndexOffset: 2200
     }).addTo(lyrSights);
     m.on('click', e => {
       L.DomEvent.stop(e);
@@ -848,10 +960,11 @@ export function renderEndLeg(anim = true) {
 
   (D.LEGL[dk] || []).forEach(l => {
     const lcc = l.cc || cc;
+    const isTrn = !!(l.trn || l.ico === 'trn' || l.ico === 'bus' || l.ico === 'metro');
     L.tooltip({
       permanent: true,
       direction: 'center',
-      className: 'lb lleg' + (l.sh ? ' sh' : ''),
+      className: 'lb lleg' + (isTrn ? ' trn' : '') + (l.sh ? ' sh' : ''),
       interactive: false
     })
       .setLatLng(l.ll)
@@ -898,8 +1011,32 @@ export function renderDay(anim = true) {
   const pts = dayPts(r);
   const dayWalks = D.WALK.filter(w => w.d === dayKey);
   const dayLifts = D.LIFT.filter(l => l.d === dayKey);
+  const dayXfers = D.XFER[dayKey] || [];
   const liftStops = new Set(dayLifts.map(l => l.s));
   const pureWalk = dp.walk === 1;
+
+  // Merge duplicate station/transport hub .dn stops within <= 60 m into their clickable .xf Hub marker
+  const hubByXf = new Map();
+  const suppressedStops = new Set();
+  st.forEach(s => {
+    if (s.base != null) return;
+    const ic = (s.s && s.s[3]) || '';
+    if (!HUB_ICONS.has(ic)) return;
+    let bestXi = -1;
+    let bestD = XFER_HUB_KM;
+    dayXfers.forEach((x, xi) => {
+      if (hubByXf.has(xi) || !x || !x.ll) return;
+      const d = hv(s.ll, x.ll);
+      if (d <= bestD) {
+        bestD = d;
+        bestXi = xi;
+      }
+    });
+    if (bestXi >= 0) {
+      hubByXf.set(bestXi, s);
+      suppressedStops.add(s.n);
+    }
+  });
 
   if (pureWalk && !dayWalks.length) {
     L.polyline(
@@ -918,37 +1055,16 @@ export function renderDay(anim = true) {
   if (segs.length) {
     const casL = [];
     const fgL = [];
+    const ovL = [];
     segs.forEach(sg => {
-      const pw = L.polyline(sg.p, {
-        color: CAS(),
-        weight: 10,
-        interactive: false,
-        lineJoin: 'round',
-        className: 'drw-h'
-      }).addTo(lyrRoute);
-      const subs = segCountrySlices(sg, baseCc).map(s => ({
-        a: s.a,
-        b: s.b,
-        pl: L.polyline(s.p, {
-          color: CC(s.c),
-          weight: 5.5,
-          interactive: false,
-          lineJoin: 'round',
-          className: 'drw-h'
-        }).addTo(lyrRoute)
-      }));
-      casL.push(pw);
-      fgL.push(...subs.map(s => s.pl));
-      if (sg.ts || sg.te) {
-        S.TRIMS.push({ raw: sg.p, cas: pw, subs, ts: sg.ts ? 10 : 0, te: sg.te ? 10 : 0 });
-      }
+      addStyledSeg(sg, baseCc, { lyrRoute, rOpt: {}, on: true, hi: true, past: false, cls: 'drw-h', casL, fgL, ovL });
     });
-    DRAW(casL, fgL, anim);
+    DRAW(casL, fgL, anim, ovL);
   }
 
   if (pts.length) {
     st.forEach(s => {
-      if (s.base != null || s.walk || D.PARK[s.n] || liftStops.has(s.n)) return;
+      if (s.base != null || s.walk || D.PARK[s.n] || liftStops.has(s.n) || suppressedStops.has(s.n)) return;
       let bd = 1e9;
       let bp = null;
       for (const p of pts) {
@@ -998,6 +1114,7 @@ export function renderDay(anim = true) {
       S.BT.push({ m, d: 'right', w, hh });
       return;
     }
+    if (suppressedStops.has(s.n)) return;
     n++;
     const cc = ctOfPlace(s.n, baseCc);
     const ic = s.s[3] || 'pin';
@@ -1021,22 +1138,30 @@ export function renderDay(anim = true) {
   dayWalks.forEach(w => {
     const cc = w.cc || baseCc;
     const col = CC(cc);
-    L.polyline(w.c, {
+    const isXfer = w.kind === 'xfer';
+    const pCas = L.polyline(w.c, {
       color: CAS(),
-      weight: 6,
-      opacity: 0.72,
+      weight: isXfer ? 6.5 : 6,
+      opacity: isXfer ? 0.9 : 0.72,
       interactive: false,
       lineJoin: 'round',
       lineCap: 'round'
     }).addTo(lyrRoute);
-    L.polyline(w.c, {
+    const pFg = L.polyline(w.c, {
       color: col,
-      weight: 3.2,
-      dashArray: '0.5 7',
+      weight: isXfer ? 3 : 3.2,
+      dashArray: isXfer ? '3 6' : '0.5 7',
       lineCap: 'round',
       lineJoin: 'round',
       interactive: false
     }).addTo(lyrRoute);
+    if (isXfer && w.c.length >= 2) {
+      const tsXf = w.ts || dayXfers.some(x => x.ll && hv(w.c[0], x.ll) <= XFER_HUB_KM);
+      const teXf = w.te || dayXfers.some(x => x.ll && hv(w.c[w.c.length - 1], x.ll) <= XFER_HUB_KM);
+      if (tsXf || teXf) {
+        S.TRIMS.push({ raw: w.c, pls: [pCas, pFg], ts: tsXf ? 10 : 0, te: teXf ? 10 : 0 });
+      }
+    }
     if (w.p && !pkPts.some(p => hv(p, w.p) < PARK_DEDUP_KM)) {
       pkPts.push(w.p);
       const m = L.marker(w.p, {
@@ -1068,57 +1193,140 @@ export function renderDay(anim = true) {
         });
       });
     }
-    L.tooltip({
-      permanent: true,
-      direction: 'center',
-      className: 'lb lwk' + (pureWalk ? ' always' : ''),
-      interactive: false
-    })
-      .setLatLng(w.m)
-      .setContent(`<span class="mpill wk" style="--cc:var(--c-${cc})">${svgI('wlk', '')}${w.t}</span>`)
-      .addTo(lyrSights);
+    if (w.m && w.t) {
+      L.tooltip({
+        permanent: true,
+        direction: 'center',
+        className: isXfer ? 'lb lxfer' : 'lb lwk' + (pureWalk ? ' always' : ''),
+        interactive: false
+      })
+        .setLatLng(w.m)
+        .setContent(
+          `<span class="mpill wk${isXfer ? ' xfer' : ''}" style="--cc:var(--c-${cc})">${svgI('wlk', '')}${w.t}</span>`
+        )
+        .addTo(lyrSights);
+    }
   });
 
   dayLifts.forEach(lf => {
     const cc = lf.cc || baseCc;
-    const col = CC(cc);
+    const kind = lf.kind || 'lift';
+    const isBoat = kind === 'boat';
+    const isSnow = kind === 'snow';
+    const col = isBoat ? BOAT_COL() : CC(cc);
+    const dotCss = isBoat ? col : `var(--c-${cc})`;
     const lt = liftLabel(lf);
+
+    const pls = [];
     const pCas = L.polyline(lf.c, {
       color: CAS(),
       weight: 6.5,
-      opacity: 0.84,
+      opacity: isBoat ? 0.88 : 0.84,
       interactive: false,
       lineCap: 'round',
       lineJoin: 'round'
     }).addTo(lyrRoute);
-    const pCab = L.polyline(lf.c, {
-      color: col,
-      weight: 2.2,
-      opacity: 0.95,
-      interactive: false,
-      lineCap: 'round',
-      lineJoin: 'round'
-    }).addTo(lyrRoute);
-    const pDot = L.polyline(lf.c, {
-      color: col,
-      weight: 5.4,
-      opacity: 0.95,
-      dashArray: '0.1 14',
-      lineCap: 'round',
-      interactive: false
-    }).addTo(lyrRoute);
-    if (lf.ts || lf.te) {
-      S.TRIMS.push({ raw: lf.c, pls: [pCas, pCab, pDot], ts: lf.ts ? 8 : 0, te: lf.te ? 8 : 0 });
-    }
-    if (!lf.ts) {
-      L.circleMarker(lf.c[0], {
-        radius: 3.5,
-        color: CAS(),
-        weight: 1.8,
-        fillColor: col,
-        fillOpacity: 1,
+    pls.push(pCas);
+
+    if (isBoat) {
+      const pBoat = L.polyline(lf.c, {
+        color: col,
+        weight: 3.2,
+        opacity: 0.95,
+        dashArray: '6 5 2 5',
+        lineCap: 'round',
+        lineJoin: 'round',
         interactive: false
       }).addTo(lyrRoute);
+      pls.push(pBoat);
+    } else if (isSnow) {
+      const pSnow = L.polyline(lf.c, {
+        color: col,
+        weight: 3.4,
+        opacity: 0.95,
+        dashArray: '8 6',
+        lineCap: 'round',
+        lineJoin: 'round',
+        interactive: false
+      }).addTo(lyrRoute);
+      pls.push(pSnow);
+    } else {
+      const pCab = L.polyline(lf.c, {
+        color: col,
+        weight: 2.2,
+        opacity: 0.95,
+        interactive: false,
+        lineCap: 'round',
+        lineJoin: 'round'
+      }).addTo(lyrRoute);
+      const pDot = L.polyline(lf.c, {
+        color: col,
+        weight: 5.4,
+        opacity: 0.95,
+        dashArray: '0.1 14',
+        lineCap: 'round',
+        interactive: false
+      }).addTo(lyrRoute);
+      pls.push(pCab, pDot);
+    }
+
+    if (lf.ts || lf.te) {
+      S.TRIMS.push({ raw: lf.c, pls, ts: lf.ts ? 10 : 0, te: lf.te ? 10 : 0 });
+    }
+    if (!lf.ts) {
+      L.marker(lf.c[0], {
+        icon: L.divIcon({
+          className: '',
+          html: `<div class="st-dot" style="--cc:${dotCss}"></div>`,
+          iconSize: [8, 8],
+          iconAnchor: [4, 4]
+        }),
+        zIndexOffset: 1500,
+        interactive: false
+      }).addTo(lyrSights);
+    }
+    if (!lf.te && lf.c.length >= 2) {
+      L.marker(lf.c[lf.c.length - 1], {
+        icon: L.divIcon({
+          className: '',
+          html: `<div class="st-dot" style="--cc:${dotCss}"></div>`,
+          iconSize: [8, 8],
+          iconAnchor: [4, 4]
+        }),
+        zIndexOffset: 1500,
+        interactive: false
+      }).addTo(lyrSights);
+    }
+    if (Array.isArray(lf.mids)) {
+      lf.mids.forEach(mid => {
+        const mll = Array.isArray(mid) ? [mid[0], mid[1]] : mid && mid.ll;
+        const mName = Array.isArray(mid) ? mid[2] || '' : (mid && mid.n) || '';
+        if (!mll) return;
+        const mm = L.marker(mll, {
+          icon: L.divIcon({
+            className: '',
+            html: `<div class="mid-dot" style="--cc:${dotCss}" title="${esc(mName)}"></div>`,
+            iconSize: [6, 6],
+            iconAnchor: [3, 3]
+          }),
+          zIndexOffset: 1400
+        }).addTo(lyrSights);
+        if (mName) {
+          mm.bindTooltip(mName, { permanent: true, direction: 'right', offset: [7, 0], className: 'lb ls mid-lb' });
+          mm.on('click', e => {
+            L.DomEvent.stop(e);
+            showPop({
+              mid: 1,
+              n: mName,
+              ll: mll,
+              d: dayKey,
+              dr: `Промежуточная станция · ${lf.n}`,
+              ds: `Сквозная гондола ${lf.n} — выход из кабины не требуется.`,
+              cc
+            });
+          });
+        }
+      });
     }
     if (lf.p && !pkPts.some(p => hv(p, lf.p) < PARK_DEDUP_KM)) {
       pkPts.push(lf.p);
@@ -1151,6 +1359,8 @@ export function renderDay(anim = true) {
         });
       });
     }
+    const pillCls = 'mpill lf' + (isBoat ? ' lf-boat' : isSnow ? ' lf-snow' : '');
+    const pillIco = lf.ico || (isBoat ? 'boat' : isSnow ? 'snow' : 'cbl');
     L.tooltip({
       permanent: true,
       direction: 'center',
@@ -1158,7 +1368,7 @@ export function renderDay(anim = true) {
       interactive: false
     })
       .setLatLng(lf.m)
-      .setContent(`<span class="mpill lf" style="--cc:var(--c-${cc})">${svgI(lf.ico || 'cbl', '')}${lt}</span>`)
+      .setContent(`<span class="${pillCls}" style="--cc:var(--c-${cc})">${svgI(pillIco, '')}${lt}</span>`)
       .addTo(lyrSights);
   });
 
@@ -1206,18 +1416,23 @@ export function renderDay(anim = true) {
     });
   });
 
-  // Transfer rings with zIndexOffset 1200 so they always appear visibly above .dn stop dots
-  (D.XFER[dayKey] || []).forEach(x => {
+  // Transfer rings with zIndexOffset 2200 (above .bm 2000 & .dn 1000), never hidden by .sh
+  dayXfers.forEach((x, xi) => {
     const cc = x.cc || baseCc;
+    const hub = hubByXf.get(xi) || null;
+    const diAttr = hub ? ` data-i="${hub.bi}_${hub.si}"` : '';
     const m = L.marker(x.ll, {
       icon: L.divIcon({
         className: '',
-        html: `<div class="xf${x.sh ? ' sh' : ''}" style="--cc:var(--c-${cc})"></div>`,
-        iconSize: [12, 12],
-        iconAnchor: [6, 6]
+        html: `<div class="xf"${diAttr} style="--cc:var(--c-${cc})"></div>`,
+        iconSize: [16, 16],
+        iconAnchor: [8, 8]
       }),
-      zIndexOffset: 1200
+      zIndexOffset: 2200
     }).addTo(lyrSights);
+    if (hub) {
+      m.bindTooltip(nm(hub.n), { permanent: true, direction: 'right', offset: [11, 0], className: 'lb ls' });
+    }
     m.on('click', e => {
       L.DomEvent.stop(e);
       showPop({
@@ -1228,6 +1443,7 @@ export function renderDay(anim = true) {
         dr: x.d,
         ds: x.ds,
         u: x.u,
+        hub,
         cc
       });
     });
@@ -1235,10 +1451,11 @@ export function renderDay(anim = true) {
 
   (D.LEGL[dayKey] || []).forEach(l => {
     const cc = l.cc || baseCc;
+    const isTrn = !!(l.trn || l.ico === 'trn' || l.ico === 'bus' || l.ico === 'metro');
     L.tooltip({
       permanent: true,
       direction: 'center',
-      className: 'lb lleg' + (l.sh ? ' sh' : ''),
+      className: 'lb lleg' + (isTrn ? ' trn' : '') + (l.sh ? ' sh' : ''),
       interactive: false
     })
       .setLatLng(l.ll)
@@ -1320,7 +1537,7 @@ export function schedPlacePop() {
 export async function showPop(bi, si) {
   const seq = ++_popSeq;
   const ob = typeof bi === 'object' && bi !== null;
-  if (!D.placesExtraLoaded && (!ob || bi.pk)) {
+  if (!D.placesExtraLoaded && (!ob || bi.pk || bi.hub)) {
     try {
       await ensurePlacesExtra();
     } catch (e) {}
@@ -1338,7 +1555,7 @@ export async function showPop(bi, si) {
     S.PREV = { c: map.getCenter(), z: map.getZoom() };
   }
 
-  selDn(ob ? null : `${bi}_${si}`);
+  selDn(ob ? (bi.hub ? `${bi.hub.bi}_${bi.hub.si}` : null) : `${bi}_${si}`);
   delete pop.dataset.vp;
 
   let ll;
@@ -1360,10 +1577,6 @@ export async function showPop(bi, si) {
         v.t === 'quick'
           ? '<span class="vp-b vp-q">По пути · 5–15 мин</span>'
           : '<span class="vp-b vp-o">Дольше / в запас</span>';
-      const dB =
-        v.drn === 'no'
-          ? '<span class="vp-b vp-r">🔴 Дрон нельзя</span>'
-          : '<span class="vp-b vp-y">🟡 Дрон с огранич.</span>';
       const dayB = dk ? `<span class="vp-b vp-d">${escH(dk)}</span>` : '';
       const tktHtml = v.tkt ? renderTicketObj(v.tkt, 'cam') : '';
       const pkObj = vpParkObj(v);
@@ -1377,10 +1590,34 @@ export async function showPop(bi, si) {
       const siteBtn = v.site
         ? `<a class="btn btn-secondary" href="${escAttr(v.site)}" target="_blank" rel="noopener" title="${escAttr(vSiteLbl)}${vHost ? ' · ' + escAttr(vHost) : ''}">${svgI('web')}Сайт</a>`
         : '';
-      pop.innerHTML = `<div class="pic">${svgI('cam', '')}</div><div class="vp-dl"><h3>${escH(v.n)}</h3>${v.en ? `<div class="vp-en">${escH(v.en)}</div>` : ''}<div class="vp-badges">${tB}${dB}${dayB}</div>${tktHtml}${pkHtml}<p><b>Участок:</b> ${escH(v.leg)}</p><p><b>Крюк и подход:</b> ${escH(v.det)}</p><p><b>Зима и свет:</b> ${escH(v.win)}</p><p><b>Камера (A7 IV / Pocket 4P):</b> ${escH(v.cam)}</p><p><b>Дрон Mavic 4 Pro (C2):</b> ${escH(v.drn_t)}</p><div class="hl"><a class="btn btn-secondary" href="${escAttr(vpMapUrl(v))}" target="_blank" rel="noopener">${svgI('pin')}Google Maps</a>${pkBtn}${siteBtn}</div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
+      pop.innerHTML = `<div class="pic">${svgI('cam', '')}</div><div class="vp-dl"><h3>${escH(v.n)}</h3>${v.en ? `<div class="vp-en">${escH(v.en)}</div>` : ''}<div class="vp-badges">${tB}${dayB}</div>${tktHtml}${pkHtml}<p><b>Участок:</b> ${escH(v.leg)}</p><p><b>Крюк и подход:</b> ${escH(v.det)}</p><p><b>Зима и свет:</b> ${escH(v.win)}</p><p><b>Камера (A7 IV / Pocket 4P):</b> ${escH(v.cam)}</p><div class="hl"><a class="btn btn-secondary" href="${escAttr(vpMapUrl(v))}" target="_blank" rel="noopener">${svgI('pin')}Google Maps</a>${pkBtn}${siteBtn}</div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
     } else if (bi.xf) {
-      const xMap = bi.u || gSearchU(String(bi.n || '').replace(/^Пересадка\s*·\s*/, ''));
-      pop.innerHTML = `<div class="pic">${svgI('xf', '')}</div><div class="pop-main"><h3>${escH(bi.n)}</h3><p class="pop-meta"><b>${escH(bi.d)}</b> · <span class="drv">${escH(bi.dr)}</span></p><p class="pop-desc">${escH(bi.ds)}</p><div class="hl"><a class="btn btn-secondary" href="${escAttr(xMap)}" target="_blank" rel="noopener">${svgI('pin')}На карте</a></div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
+      let hubBody = '';
+      let extraBtns = '';
+      let xMap = bi.u || gSearchU(String(bi.n || '').replace(/^Пересадка\s*·\s*/, ''));
+      if (bi.hub && bi.hub.s) {
+        const hs = bi.hub.s;
+        const hName = hs[0];
+        const pk = D.PARK[hName];
+        const pki = getParkData(hName, pk);
+        const hd = D.DESC[hName];
+        const pr = D.PRICE[hName];
+        const site = (D.SITE && D.SITE[hName]) || (D.MENU && D.MENU[hName]) || '';
+        const siteMeta = (D.SITE_LABEL && D.SITE_LABEL[hName]) || 'Официальный сайт';
+        hubBody += renderTicket(hName, pr, !!(pk || pki), hs[3]);
+        hubBody += renderParkBox(pk, pki);
+        if (hd && hd[1]) hubBody += `<p class="pop-desc">${hd[1]}</p>`;
+        if (hd && hd[2]) hubBody += `<p class="pop-tip"><b>Интересно:</b> ${hd[2]}</p>`;
+        xMap = gm(hs) || xMap;
+        const host = site ? siteHost(site) : '';
+        if (site) {
+          extraBtns += `<a class="btn btn-secondary" href="${escAttr(site)}" target="_blank" rel="noopener" title="${escAttr(siteMeta)}${host ? ' · ' + escAttr(host) : ''}">${svgI('web')}Сайт</a>`;
+        }
+      }
+      pop.innerHTML = `<div class="pic">${svgI('xf', '')}</div><div class="pop-main"><h3>${escH(bi.n)}</h3><p class="pop-meta"><b>${escH(bi.d)}</b> · <span class="drv">${escH(bi.dr)}</span></p>${bi.ds ? `<p class="pop-desc">${escH(bi.ds)}</p>` : ''}${hubBody}<div class="hl"><a class="btn btn-secondary" href="${escAttr(xMap)}" target="_blank" rel="noopener">${svgI('pin')}Google Maps</a>${extraBtns}</div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
+    } else if (bi.mid) {
+      const mMap = gSearchU(bi.n);
+      pop.innerHTML = `<div class="pic">${svgI('cbl', '')}</div><div class="pop-main"><h3>${escH(bi.n)}</h3><p class="pop-meta"><b>${escH(bi.d)}</b> · <span class="drv">${escH(bi.dr)}</span></p><p class="pop-desc">${escH(bi.ds)}</p><div class="hl"><a class="btn btn-secondary" href="${escAttr(mMap)}" target="_blank" rel="noopener">${svgI('pin')}На карте</a></div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
     } else {
       const pki = getParkData(bi.s, ll);
       const pkData =

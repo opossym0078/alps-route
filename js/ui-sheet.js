@@ -214,7 +214,7 @@ function chipify(tx, bi) {
 }
 
 // Word-bounded transit regex (prevents false matches like Reiserer/Acherer -> RER)
-const RAIL_RE = /\b(?:TGV|SBB|BOB|WAB|Railjet|RJX|WESTbahn|RER|S-Bahn|S3|S6|M4|Express)\b|ÖBB|поезд/i;
+const RAIL_RE = /\b(?:TGV|SBB|BOB|WAB|Railjet|RJX|WESTbahn|RER|S-Bahn|S3|S6|U1|M1|M3|M4|M14|Express)\b|ÖBB|поезд|метро/i;
 const BUS_RE = /\b(?:100E|Bus)\b|автобус/i;
 
 function sRow(r, bi, isNow) {
@@ -345,10 +345,6 @@ function baseList(i) {
 }
 
 export function vpRow(v, d, showDay) {
-  const dTag =
-    v.drn === 'no'
-      ? '<span class="vp-tag vp-r">🔴 Дрон нельзя</span>'
-      : '<span class="vp-tag vp-y">🟡 Дрон с огранич.</span>';
   let chip = '';
   if (v.tkt) {
     const p = String(v.tkt.p || '').trim();
@@ -370,7 +366,7 @@ export function vpRow(v, d, showDay) {
   const siteLnk = v.site
     ? `<a class="mlk" href="${escAttr(v.site)}" target="_blank" rel="noopener" title="${escAttr(v.sitel || 'Официальный сайт')}${vHost ? ' · ' + escAttr(vHost) : ''}">${svgI('web', '')}Сайт</a>`
     : '';
-  return `<div class="pl vp-row${v.t === 'opt' ? ' opt' : ''}" data-vp="${v.id}" data-vpd="${escH(d)}"><div class="pic">${svgI('cam', '')}</div><div class="pl-b"><div class="pl-hd"><h4>${escH(v.n)}${showDay ? ` <span class="vp-day">${escH(d)}</span>` : ''}</h4>${chip}</div><p>${escH(v.det)}</p><p class="vp-sub">${escH(v.win)}</p><div class="meta">${dTag}${pkTag}${pkLnk}<a class="mlk" href="${escAttr(vpMapUrl(v))}" target="_blank" rel="noopener">${svgI('pin', '')}Google Maps</a>${siteLnk}</div></div></div>`;
+  return `<div class="pl vp-row${v.t === 'opt' ? ' opt' : ''}" data-vp="${v.id}" data-vpd="${escH(d)}"><div class="pic">${svgI('cam', '')}</div><div class="pl-b"><div class="pl-hd"><h4>${escH(v.n)}${showDay ? ` <span class="vp-day">${escH(d)}</span>` : ''}</h4>${chip}</div><p>${escH(v.det)}</p><p class="vp-sub">${escH(v.win)}</p><div class="meta">${pkTag}${pkLnk}<a class="mlk" href="${escAttr(vpMapUrl(v))}" target="_blank" rel="noopener">${svgI('pin', '')}Google Maps</a>${siteLnk}</div></div></div>`;
 }
 
 export function vpSection(dayKeys) {

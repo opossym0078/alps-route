@@ -70,6 +70,7 @@ html[data-theme=dark] .bm.on {
   place-items: center;
   box-shadow: inset 0 0 0 2px var(--cc, var(--route)), 0 2px 6px rgba(46, 32, 26, .2);
   cursor: pointer;
+  transform: translate(var(--ox, 0px), var(--oy, 0px));
 }
 .sm svg {
   width: 15px;
@@ -90,6 +91,7 @@ html[data-theme=dark] .sm {
   border: 4px solid var(--cc, var(--route));
   box-shadow: 0 2px 6px color-mix(in srgb, #2d2b2b 28%, transparent);
   cursor: pointer;
+  transform: translate(var(--ox, 0px), var(--oy, 0px));
 }
 html[data-theme=dark] .dn {
   background: #1c1917;
@@ -146,6 +148,7 @@ html[data-theme=dark] .dn .dnh {
   border: 0;
   border-radius: 0;
   box-shadow: none;
+  transform: translate(var(--ox, 0px), var(--oy, 0px));
 }
 .zi .pk {
   display: block;
@@ -174,25 +177,74 @@ html[data-theme=dark] .pk .dnh {
   stroke-width: 2.1;
 }
 
-/* Transfer hub rings (.xf) */
+/* Transfer hub rings (.xf) — crisp 16x16 high-contrast double-ring bullseye, never hidden */
 .xf {
-  width: 12px;
-  height: 12px;
+  position: relative;
+  width: 16px;
+  height: 16px;
   border-radius: 50%;
+  display: grid;
+  place-items: center;
   background: #fff;
-  border: 2.6px solid var(--cc, var(--route));
-  box-shadow: 0 0 0 2.5px rgba(255, 255, 255, .94), 0 1px 4px rgba(0, 0, 0, .22);
+  border: 3px solid var(--cc, var(--route));
+  box-shadow: 0 0 0 2.5px rgba(255, 255, 255, .96), 0 2px 6px rgba(0, 0, 0, .28);
   cursor: pointer;
+  transition: transform .14s cubic-bezier(.2, 0, 0, 1), box-shadow .16s;
+}
+.xf::after {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--cc, var(--route));
+}
+.xf:hover {
+  transform: scale(1.18);
+}
+.xf.sel {
+  transform: scale(1.24);
+  box-shadow: 0 0 0 3px #fff, 0 0 0 5px var(--cc, var(--route)), 0 3px 10px rgba(0, 0, 0, .32);
 }
 html[data-theme=dark] .xf {
   background: #141210;
-  box-shadow: 0 0 0 2.5px rgba(20, 18, 16, .95), 0 1px 5px rgba(0, 0, 0, .55);
+  box-shadow: 0 0 0 2.5px rgba(20, 18, 16, .96), 0 2px 7px rgba(0, 0, 0, .62);
 }
-.xf.sh {
-  display: none;
+html[data-theme=dark] .xf.sel {
+  box-shadow: 0 0 0 3px #141210, 0 0 0 5px var(--cc, var(--route)), 0 3px 12px rgba(0, 0, 0, .7);
 }
-.zi .xf.sh {
-  display: block;
+
+/* Non-transfer lift/boat/snow station endpoints (.st-dot) */
+.st-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--cc, var(--route));
+  border: 2px solid #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, .3);
+  pointer-events: none;
+}
+html[data-theme=dark] .st-dot {
+  border-color: #141210;
+  box-shadow: 0 1px 5px rgba(0, 0, 0, .65);
+}
+
+/* Continuous gondola intermediate stations (.mid-dot, no cabin change) */
+.mid-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #fff;
+  border: 1.8px solid color-mix(in srgb, var(--cc, var(--route)) 60%, var(--color-neutral-600));
+  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, .9), 0 1px 3px rgba(0, 0, 0, .2);
+  cursor: pointer;
+  transition: transform .14s cubic-bezier(.2, 0, 0, 1);
+}
+.mid-dot:hover {
+  transform: scale(1.35);
+}
+html[data-theme=dark] .mid-dot {
+  background: #1c1917;
+  box-shadow: 0 0 0 1.5px rgba(20, 18, 16, .9), 0 1px 4px rgba(0, 0, 0, .55);
 }
 
 /* Viewpoints & photo-spot markers (v10-vp) */
@@ -325,8 +377,22 @@ html[data-theme=dark] .leaflet-tooltip.lb.sel {
   margin-left: -6px;
 }
 
+.leaflet-tooltip.lb.mid-lb {
+  display: none;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--color-neutral-700);
+}
+.z14 .leaflet-tooltip.lb.mid-lb {
+  display: block;
+}
+html[data-theme=dark] .leaflet-tooltip.lb.mid-lb {
+  color: #d8d2ce;
+}
+
 .leaflet-tooltip.lb.lleg,
 .leaflet-tooltip.lb.lwk,
+.leaflet-tooltip.lb.lxfer,
 .leaflet-tooltip.lb.llift {
   display: flex;
   align-items: center;
@@ -337,12 +403,14 @@ html[data-theme=dark] .leaflet-tooltip.lb.sel {
   text-shadow: none;
 }
 .leaflet-tooltip.lb.lwk,
+.leaflet-tooltip.lb.lxfer,
 .leaflet-tooltip.lb.lleg.sh,
 .leaflet-tooltip.lb.llift.sh {
   display: none;
 }
 .zi .leaflet-tooltip.lb.lwk,
 .leaflet-tooltip.lb.lwk.always,
+.z13 .leaflet-tooltip.lb.lxfer,
 .zi .leaflet-tooltip.lb.lleg.sh,
 .zi .leaflet-tooltip.lb.llift.sh {
   display: flex;
@@ -365,9 +433,24 @@ html[data-theme=dark] .leaflet-tooltip.lb.sel {
   font-weight: 600;
   border-style: dashed;
 }
+.mpill.xfer {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-style: dashed;
+}
 .mpill.lf {
   font-weight: 700;
   border-width: 1.2px;
+}
+.mpill.lf-boat {
+  --cc: #0e7490;
+}
+html[data-theme=dark] .mpill.lf-boat {
+  --cc: #58c4dc;
+}
+.mpill.lf-snow {
+  border-style: dashed;
 }
 .mpill svg {
   width: 12px;

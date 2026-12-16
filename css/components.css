@@ -965,8 +965,7 @@ html[data-theme=dark] .pop-badge.pk-paid {
   gap: 5px;
   margin: 2px 0 7px;
 }
-.vp-b,
-.vp-tag {
+.vp-b {
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -985,14 +984,6 @@ html[data-theme=dark] .pop-badge.pk-paid {
   background: rgba(46, 32, 26, .08);
   color: var(--color-neutral-700);
 }
-.vp-r {
-  background: rgba(204, 51, 51, .12);
-  color: #9f1c1c;
-}
-.vp-y {
-  background: rgba(196, 138, 16, .16);
-  color: #7a5200;
-}
 .vp-d {
   background: rgba(46, 32, 26, .07);
   color: var(--color-neutral-700);
@@ -1005,14 +996,6 @@ html[data-theme=dark] .vp-o,
 html[data-theme=dark] .vp-d {
   background: rgba(255, 255, 255, .1);
   color: var(--color-neutral-800);
-}
-html[data-theme=dark] .vp-r {
-  background: rgba(239, 83, 80, .2);
-  color: #ff9e9e;
-}
-html[data-theme=dark] .vp-y {
-  background: rgba(235, 180, 52, .2);
-  color: #f6cf6b;
 }
 .vp-dl p {
   margin: 4px 0;
@@ -1846,11 +1829,15 @@ html[data-theme=dark] .ckp {
   .sbody > .an { animation: rin .3s cubic-bezier(.2, 0, 0, 1) both; }
   .sm.an, .dn.an, .bm.on.an { animation: mpop .38s cubic-bezier(.2, 0, 0, 1) both; }
   .leaflet-tooltip.lb.an { animation: tin .3s cubic-bezier(.2, 0, 0, 1) both; }
-  .btn, .dtc, .x, .tabs button, .card2, .sm, .dn, .bm {
+  .btn, .dtc, .x, .tabs button, .card2, .bm {
     transition: transform .14s cubic-bezier(.2, 0, 0, 1), background-color .15s, color .15s, box-shadow .2s;
   }
+  .sm, .dn {
+    transition: scale .14s cubic-bezier(.2, 0, 0, 1), background-color .15s, color .15s, box-shadow .2s;
+  }
   .btn:active, .dtc:active, .x:active, .tabs button:active { transform: scale(.96); }
-  .sm:hover, .dn:hover, .bm:hover { transform: scale(1.12); }
+  .sm:hover, .dn:hover { scale: 1.12; }
+  .bm:hover { transform: scale(1.12); }
   .card2:active { transform: scale(.99); }
   .rp {
     position: absolute;
