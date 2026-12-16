@@ -3,6 +3,14 @@
 .leaflet-container {
   font-family: var(--font-body);
 }
+.leaflet-zoom-anim .leaflet-zoom-animated {
+  transition: transform .36s cubic-bezier(.22, 1, .36, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .leaflet-zoom-anim .leaflet-zoom-animated {
+    transition-duration: 0s;
+  }
+}
 .leaflet-tile-pane {
   filter: none;
 }
@@ -80,6 +88,17 @@ html[data-theme=dark] .sm {
   background: color-mix(in srgb, var(--cc, var(--route)) 24%, #1c1917);
   color: color-mix(in srgb, var(--cc, var(--route)) 80%, #fff);
   box-shadow: inset 0 0 0 2px var(--cc, var(--route)), 0 2px 8px rgba(0, 0, 0, .5);
+}
+.sm.sel {
+  background: var(--cc, var(--route));
+  color: #fff;
+  scale: 1.18;
+  box-shadow: 0 0 0 2.5px rgba(255, 255, 255, .95), 0 3px 10px rgba(30, 20, 15, .32);
+}
+html[data-theme=dark] .sm.sel {
+  background: var(--cc, var(--route));
+  color: #141210;
+  box-shadow: 0 0 0 2.5px rgba(20, 18, 16, .95), 0 3px 12px rgba(0, 0, 0, .65);
 }
 
 /* Day stop dots -> transparent outlined icons at zoom >= 12 (.dn, .zi .dn) */
@@ -189,7 +208,7 @@ html[data-theme=dark] .pk .dnh {
   border: 3px solid var(--cc, var(--route));
   box-shadow: 0 0 0 2.5px rgba(255, 255, 255, .96), 0 2px 6px rgba(0, 0, 0, .28);
   cursor: pointer;
-  transition: transform .14s cubic-bezier(.2, 0, 0, 1), box-shadow .16s;
+  transition: transform .14s cubic-bezier(.2, 0, 0, 1);
 }
 .xf::after {
   content: '';
@@ -259,7 +278,7 @@ html[data-theme=dark] .mid-dot {
   color: var(--cc, var(--route));
   border: 2px solid var(--cc, var(--route));
   box-shadow: 0 2px 7px rgba(30, 20, 15, .22);
-  transition: transform .14s cubic-bezier(.2, 0, 0, 1), background-color .15s, color .15s, box-shadow .18s;
+  transition: transform .14s cubic-bezier(.2, 0, 0, 1);
 }
 .vp svg {
   width: 13px;
@@ -339,7 +358,9 @@ html[data-theme=dark] .vp.mini.sel {
   margin: 0;
   font: 600 11px/1.1 var(--font-body);
   color: var(--color-neutral-900);
-  text-shadow: 0 0 3px #fff, 0 0 3px #fff, 0 0 2px #fff, 0 0 1px #fff;
+  text-shadow: none;
+  -webkit-text-stroke: 3px #fff;
+  paint-order: stroke fill;
   white-space: nowrap;
 }
 .leaflet-tooltip.lb::before {
@@ -347,7 +368,8 @@ html[data-theme=dark] .vp.mini.sel {
 }
 html[data-theme=dark] .leaflet-tooltip.lb {
   color: #f1ece9;
-  text-shadow: 0 0 3px #141210, 0 0 3px #141210, 0 0 2px #141210, 0 0 1px #141210;
+  text-shadow: none;
+  -webkit-text-stroke: 3px #141210;
 }
 .leaflet-tooltip.lbase {
   font-weight: 700;
@@ -361,6 +383,7 @@ html[data-theme=dark] .leaflet-tooltip.lb {
   padding: 4px 8px;
   border-radius: 8px;
   text-shadow: none;
+  -webkit-text-stroke: 0;
   font-weight: 700;
   font-size: 12px;
   box-shadow: 0 2px 10px rgba(46, 32, 26, .18);
@@ -369,6 +392,7 @@ html[data-theme=dark] .leaflet-tooltip.lb {
 html[data-theme=dark] .leaflet-tooltip.lb.sel {
   background: rgba(40, 35, 33, .94);
   text-shadow: none;
+  -webkit-text-stroke: 0;
 }
 .zi .leaflet-tooltip-right.ls {
   margin-left: 6px;
@@ -401,6 +425,7 @@ html[data-theme=dark] .leaflet-tooltip.lb.mid-lb {
   border: 0;
   box-shadow: none;
   text-shadow: none;
+  -webkit-text-stroke: 0;
 }
 .leaflet-tooltip.lb.lwk,
 .leaflet-tooltip.lb.lxfer,

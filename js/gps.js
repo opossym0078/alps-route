@@ -13,6 +13,16 @@ export function initGps() {
   let fol = false;
   let first = true;
   let lock = null;
+  let selfZoom = false;
+
+  const centerOnGps = ll => {
+    selfZoom = true;
+    try {
+      map.setView(ll, Math.max(map.getZoom(), 14), { animate: true });
+    } finally {
+      selfZoom = false;
+    }
+  };
 
   const say = m => showToast(m, 3500);
 
@@ -95,7 +105,7 @@ export function initGps() {
     }
     if (first) {
       first = false;
-      map.setView(ll, Math.max(map.getZoom(), 14), { animate: true });
+      centerOnGps(ll);
     } else if (fol) {
       map.panTo(ll, { animate: true, duration: 0.6 });
     }
@@ -143,7 +153,7 @@ export function initGps() {
     if (!fol) {
       fol = true;
       st();
-      if (mk) map.setView(mk.getLatLng(), Math.max(map.getZoom(), 14), { animate: true });
+      if (mk) centerOnGps(mk.getLatLng());
       return;
     }
     off();
@@ -151,6 +161,12 @@ export function initGps() {
 
   map.on('dragstart', () => {
     if (fol) {
+      fol = false;
+      st();
+    }
+  });
+  map.on('zoomstart', () => {
+    if (!selfZoom && fol) {
       fol = false;
       st();
     }

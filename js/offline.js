@@ -133,6 +133,7 @@ export function updOff() {
 export async function offToggle() {
   if (RUN) {
     RUN = false;
+    updOff();
     return;
   }
   const native = isNativeApp();
@@ -153,18 +154,30 @@ export async function offToggle() {
     navigator.storage.persist().catch(() => {});
   }
 
-  const L = tileList();
-  // Inside Android EurotourApp, MainActivity.handleTile() already persists tiles
-  // to native files/tiles/, so avoid redundant JS CacheStorage writes.
-  const c = native ? null : await caches.open('tiles-pre');
-  const t = S.curTile ? S.curTile() : { url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', st: 'osm', sd: 'abc' };
-
   RUN = true;
   done = 0;
   bytes = 0;
   fail = 0;
   let i = 0;
+  const L = tileList();
   updOff();
+
+  // Inside Android EurotourApp, MainActivity.handleTile() already persists tiles
+  // to native files/tiles/, so avoid redundant JS CacheStorage writes.
+  let c = null;
+  try {
+    c = native ? null : await caches.open('tiles-pre');
+  } catch (e) {
+    RUN = false;
+    updOff();
+    showToast('Не удалось открыть хранилище кэша', 4000);
+    return;
+  }
+  if (!RUN) {
+    updOff();
+    return;
+  }
+  const t = S.curTile ? S.curTile() : { url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', st: 'osm', sd: 'abc' };
 
   const sd = t.sd || 'abc';
   const tileUrl = (z, x, y, n) =>
@@ -226,14 +239,17 @@ export async function offToggle() {
   };
 
   await Promise.all([worker(), worker()]);
-  const full = done >= L.length;
+  const ok = done - fail;
+  const full = done >= L.length && ok > 0 && fail < L.length * 0.2;
   RUN = false;
   lsSet('eurotour_off_v3', JSON.stringify({ n: L.length, done, b: bytes, fail, full, t: Date.now() }));
   updOff();
   showToast(
     full
       ? `Карта сохранена: ${mb(bytes)}. Без сети откроется с экрана «Домой» или по ссылке`
-      : 'Сохранение приостановлено',
+      : done >= L.length
+        ? `Не удалось сохранить карту (${fail} ошибок из ${L.length})`
+        : 'Сохранение приостановлено',
     4000
   );
 }

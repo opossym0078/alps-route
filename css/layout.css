@@ -29,10 +29,14 @@ html[data-theme=dark] #map {
 }
 
 /* Liquid Glass shared surfaces */
-#top, .card2, #gps {
+#top, #gps {
   background: var(--lg-hi), var(--lg);
   -webkit-backdrop-filter: var(--lg-blur);
   backdrop-filter: var(--lg-blur);
+  box-shadow: var(--lg-rim), var(--lg-sh);
+}
+.card2 {
+  background: var(--lg-hi), var(--lg-card);
   box-shadow: var(--lg-rim), var(--lg-sh);
 }
 #sheet, #pop {
@@ -40,6 +44,14 @@ html[data-theme=dark] #map {
   -webkit-backdrop-filter: var(--lg-blur);
   backdrop-filter: var(--lg-blur);
   box-shadow: var(--lg-rim), var(--lg-sh);
+}
+body.map-moving #top,
+body.map-moving #gps,
+body.map-moving #pop,
+body.map-moving #sheet {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: var(--lg-hi), var(--lg-moving);
 }
 
 /* Top floating header capsule */
@@ -197,20 +209,21 @@ html[data-theme=dark] #themeBtn .th-m {
   position: absolute;
   left: 0;
   right: 0;
-  top: 5px;
-  height: 6px;
+  top: 0;
+  height: 16px;
   border-radius: 99px;
   background: var(--g, rgba(46, 32, 26, .12));
   opacity: .45;
-  transition: all .22s cubic-bezier(.2, 0, 0, 1);
+  transform-origin: center;
+  transform: scaleY(.375);
+  transition: transform .2s cubic-bezier(.2, 0, 0, 1), opacity .2s cubic-bezier(.2, 0, 0, 1);
 }
 html[data-theme=dark] #strip .dy::before {
   background: var(--g, rgba(255, 255, 255, .14));
 }
 #strip .sg.on .dy::before {
   opacity: 1;
-  top: 4px;
-  height: 8px;
+  transform: scaleY(.5);
   box-shadow: 0 0 0 2px rgba(255, 255, 255, .72), 0 2px 8px var(--card-glow);
 }
 html[data-theme=dark] #strip .sg.on .dy::before {
@@ -221,15 +234,13 @@ html[data-theme=dark] #strip .sg.on .dy::before {
 }
 #strip .dy.sel::before {
   opacity: 1;
-  top: 2px;
-  height: 16px;
+  transform: scaleY(1);
   border-radius: 99px;
   outline: none;
 }
 #strip .dy.now::before {
   opacity: 1;
-  top: 2px;
-  height: 16px;
+  transform: scaleY(1);
   border-radius: 99px;
   box-shadow: 0 0 0 1.5px var(--color-neutral-900);
   outline: none;
@@ -315,8 +326,11 @@ html[data-theme=dark] #pop::-webkit-scrollbar-thumb {
   border-top: 0;
   border-radius: 32px 32px 0 0;
   z-index: 8;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
   transform: translateY(105%);
-  transition: transform .5s cubic-bezier(.32, 1.25, .5, 1);
+  transition: transform .36s cubic-bezier(.22, 1, .36, 1), opacity .22s ease, visibility 0s linear .36s;
   display: flex;
   flex-direction: column;
 }
@@ -330,12 +344,13 @@ html[data-theme=dark] #pop::-webkit-scrollbar-thumb {
   margin: 8px auto 0;
 }
 #sheet.on {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
   transform: none;
+  transition: transform .42s cubic-bezier(.22, 1, .36, 1), opacity .18s ease, visibility 0s linear 0s;
 }
 #sheet:not(.on) {
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
   box-shadow: none;
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
@@ -504,13 +519,6 @@ html[data-theme=dark] #pop::-webkit-scrollbar-thumb {
     height: 22px;
   }
   #strip .dy::before {
-    top: 8px;
-  }
-  #strip .sg.on .dy::before {
-    top: 7px;
-  }
-  #strip .dy.sel::before,
-  #strip .dy.now::before {
     top: 3px;
   }
 }
@@ -575,9 +583,12 @@ html[data-theme=dark] #pop::-webkit-scrollbar-thumb {
     min-height: 0;
   }
   #pop {
-    left: calc(var(--sw) + 20px);
+    left: 0;
+    top: 0;
     right: auto;
+    bottom: auto;
     width: min(420px, calc(100% - var(--sw) - 30px));
+    will-change: transform;
   }
   #gps {
     bottom: 24px;

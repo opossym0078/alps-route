@@ -212,7 +212,7 @@ export function paintWx() {
 export async function loadWx() {
   try {
     const cached = JSON.parse(lsGet('eurotour_wx3', 'alps_wx3') || 'null');
-    if (cached) {
+    if (cached && Array.isArray(cached.b) && cached.b.length === D.B.length) {
       S.WX = cached;
       paintWx();
       if (Date.now() - cached.t < 3 * 36e5) return;
@@ -275,10 +275,13 @@ export async function loadWx() {
             return r.json();
           })
           .then(metDaily);
-      const b = await Promise.all(D.B.map(x => one(x.ll)));
+      const bRes = await Promise.allSettled(D.B.map(x => one(x.ll)));
+      const b = bRes.map(r => (r.status === 'fulfilled' ? r.value : null));
+      if (!b.some(Boolean)) throw new Error('MET all bases failed');
       const m = {};
-      (await Promise.all(mk.map(k => one(MT[k].ll, MT[k].el).catch(() => null)))).forEach((x, j) => {
-        m[mk[j]] = x;
+      const mRes = await Promise.allSettled(mk.map(k => one(MT[k].ll, MT[k].el)));
+      mRes.forEach((r, j) => {
+        m[mk[j]] = r.status === 'fulfilled' ? r.value : null;
       });
       return { b, m, src: 'MET Norway (yr.no)' };
     } finally {
@@ -299,8 +302,11 @@ export async function loadWx() {
     paintWx();
   } catch (e) {
     S.WXERR = true;
-    if (S.DAY && S.actions.refreshDayCard) S.actions.refreshDayCard();
-    paintWx();
+    if (S.WX) {
+      paintWx();
+    } else if (S.DAY && S.actions.refreshDayCard) {
+      S.actions.refreshDayCard();
+    }
   }
 }
 

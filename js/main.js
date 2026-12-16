@@ -132,7 +132,10 @@ function initInteractions() {
           (e.clientY - r.top) +
           'px';
         el.appendChild(sp);
-        sp.addEventListener('animationend', () => sp.remove(), { once: true });
+        const rm = () => sp.remove();
+        sp.addEventListener('animationend', rm, { once: true });
+        sp.addEventListener('animationcancel', rm, { once: true });
+        setTimeout(rm, 600);
       },
       { passive: true }
     );
@@ -225,14 +228,13 @@ function initResizeSync() {
         }
         refreshPopMetrics();
         placePop();
-      } else if (S.DAY) {
-        selectDay(S.DAY, false);
-      } else if (S.LEGM) {
-        openLeg(S.LEGM, false, S.LEGD);
-      } else {
-        focus(S.cur, false, S.LEG);
-        // Sync active card scroll instantly when Fold 7 folds/unfolds across 760px
-        if (crossed) {
+      } else if (crossed) {
+        if (S.DAY) {
+          selectDay(S.DAY, false);
+        } else if (S.LEGM) {
+          openLeg(S.LEGM, false, S.LEGD);
+        } else {
+          focus(S.cur, false, S.LEG);
           toCard(S.cur, false);
           requestAnimationFrame(() => toCard(S.cur, false));
         }
@@ -277,7 +279,13 @@ async function boot() {
     return;
   }
 
-  initMap();
+  try {
+    initMap();
+  } catch (err) {
+    console.error('[Eurotour] Map init failed:', err);
+    showToast('Не удалось инициализировать карту — обновите страницу', 8000);
+    return;
+  }
   applyTheme();
 
   addEventListener('themechange', () => {

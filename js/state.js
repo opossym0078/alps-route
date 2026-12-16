@@ -6,9 +6,31 @@ export const ACC = '#2663a8';
 export const DARK = () => document.documentElement.dataset.theme === 'dark';
 export const CAS = () => (DARK() ? '#1c1917' : '#fff');
 export const CV = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-export const CC = c => CV('--c-' + c) || ACC;
-export const WIDE = () => matchMedia('(min-width:760px)').matches;
-export const RM = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+const _CTRY_KEYS = ['fr', 'de', 'ch', 'li', 'at', 'it', 'hu'];
+let _ccCache = null;
+let _ccDark = null;
+addEventListener('themechange', () => {
+  _ccCache = null;
+});
+export const CC = c => {
+  const d = DARK();
+  if (!_ccCache || _ccDark !== d) {
+    const cs = getComputedStyle(document.documentElement);
+    _ccCache = {};
+    _ccDark = d;
+    for (const k of _CTRY_KEYS) {
+      const v = cs.getPropertyValue('--c-' + k).trim();
+      if (v) _ccCache[k] = v;
+    }
+  }
+  return (c && _ccCache[c]) || (c && CV('--c-' + c)) || ACC;
+};
+
+const _mqWide = matchMedia('(min-width:760px)');
+const _mqRm = matchMedia('(prefers-reduced-motion: reduce)');
+export const WIDE = () => _mqWide.matches;
+export const RM = () => _mqRm.matches;
 
 export const esc = s =>
   String(s == null ? '' : s)
@@ -50,13 +72,14 @@ export const TD0 = (() => {
 export const TODAY = TD0;
 
 export const QN = new URLSearchParams(location.search).get('now');
+const _HAS_TODAY_Q = !!new URLSearchParams(location.search).get('today');
 
 export const NOWM = () => {
   if (QN) {
     const m = /^(\d{1,2}):(\d\d)$/.exec(QN);
     if (m) return +m[1] * 60 + +m[2];
   }
-  if (new URLSearchParams(location.search).get('today')) return 12 * 60;
+  if (_HAS_TODAY_Q) return 12 * 60;
   const d = new Date();
   return d.getHours() * 60 + d.getMinutes();
 };
@@ -101,28 +124,45 @@ export function showToast(msg, duration = 3800, onClick = null) {
   }, duration);
 }
 
+const _animCleanup = new WeakMap();
 export function animateEl(el, delay = 0) {
   if (!el || RM()) return;
-  if (el.classList.contains('an')) {
-    el.classList.remove('an');
-    void el.offsetWidth;
+  const prev = _animCleanup.get(el);
+  if (prev) {
+    el.removeEventListener('animationend', prev);
+    el.removeEventListener('animationcancel', prev);
+    _animCleanup.delete(el);
   }
-  if (delay != null) el.style.animationDelay = delay + 'ms';
-  el.classList.add('an');
-  el.addEventListener(
-    'animationend',
-    () => {
+  const start = () => {
+    if (!el.isConnected) return;
+    if (delay != null) el.style.animationDelay = delay + 'ms';
+    el.classList.add('an');
+    const onEnd = () => {
+      el.removeEventListener('animationend', onEnd);
+      el.removeEventListener('animationcancel', onEnd);
+      _animCleanup.delete(el);
       el.classList.remove('an');
       el.style.animationDelay = '';
       el.style.removeProperty('--dx');
       el.style.removeProperty('--dy');
-    },
-    { once: true }
-  );
+    };
+    _animCleanup.set(el, onEnd);
+    el.addEventListener('animationend', onEnd, { once: true });
+    el.addEventListener('animationcancel', onEnd, { once: true });
+  };
+  if (el.classList.contains('an')) {
+    el.classList.remove('an');
+    requestAnimationFrame(start);
+  } else {
+    start();
+  }
 }
 
 export function setCtry(c) {
-  document.documentElement.dataset.ctry = c || 'fr';
+  const next = c || 'fr';
+  if (document.documentElement.dataset.ctry !== next) {
+    document.documentElement.dataset.ctry = next;
+  }
 }
 
 export const S = {

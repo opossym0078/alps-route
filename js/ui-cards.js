@@ -243,7 +243,6 @@ export function legCard(i) {
 
 export function selectDay(k, anim = true) {
   if (!D.DAYPLAN[k]) return;
-  const dx = S.lastDay ? Math.sign(D.DKEYS.indexOf(k) - D.DKEYS.indexOf(S.lastDay)) : 0;
   S.lastDay = k;
   S.FLY_ANIM = anim;
   S.DAY = k;
@@ -257,8 +256,6 @@ export function selectDay(k, anim = true) {
   const cards = $('#cards');
   cards.innerHTML = dayCard(k);
   cards.scrollLeft = 0;
-  animateCards(dx);
-  layout();
   renderDay(anim);
   const st = stopsOf(k);
   const r = D.DAYR[k];
@@ -281,8 +278,6 @@ export function exitDay(i) {
   markStrip();
   const cards = $('#cards');
   cards.innerHTML = S.ch;
-  animateCards();
-  layout();
   paintWx();
   updOff();
   toCard(cards.children[CI(i)]);
@@ -307,8 +302,6 @@ export function openLeg(i, anim = true, fromDay = true) {
     document.querySelectorAll('.sg').forEach((e, j) => e.classList.toggle('on', j === D.B.length - 1));
     cards.innerHTML = legCard(i);
     cards.scrollLeft = 0;
-    animateCards();
-    layout();
     renderEndLeg(anim);
     return;
   }
@@ -316,8 +309,6 @@ export function openLeg(i, anim = true, fromDay = true) {
   closeSheet();
   cards.innerHTML = legCard(i);
   cards.scrollLeft = 0;
-  animateCards();
-  layout();
   focus(i + 1, anim, true);
 }
 
@@ -325,8 +316,6 @@ export function exitLeg(c) {
   S.LEGM = null;
   const cards = $('#cards');
   cards.innerHTML = S.ch;
-  animateCards();
-  layout();
   paintWx();
   updOff();
   toCard(cards.children[CI(c)]);
@@ -451,31 +440,38 @@ export function initCards() {
   S.actions.toCard = toCard;
   S.actions.refreshDayCard = () => {
     const cards = $('#cards');
-    if (S.DAY && cards) cards.innerHTML = dayCard(S.DAY);
+    if (S.DAY && cards) {
+      cards.innerHTML = dayCard(S.DAY);
+      layout();
+    }
   };
 
   const cards = $('#cards');
   if (!cards) return;
 
-  cards.addEventListener('scroll', () => {
-    if (S.DAY || S.LEGM || WIDE() || Date.now() < _progScrollUntil) return;
-    clearTimeout(_scrollDebounce);
-    _scrollDebounce = setTimeout(() => {
+  cards.addEventListener(
+    'scroll',
+    () => {
       if (S.DAY || S.LEGM || WIDE() || Date.now() < _progScrollUntil) return;
-      const mid = cards.scrollLeft + cards.clientWidth / 2;
-      let best = 0;
-      let bd = 1e9;
-      [...cards.children].forEach((c, j) => {
-        const d = Math.abs(c.offsetLeft + c.offsetWidth / 2 - mid);
-        if (d < bd) {
-          bd = d;
-          best = j;
-        }
-      });
-      const x = S.CARD[best];
-      if (x && (x.c !== S.cur || x.l !== S.LEG)) focus(x.c, true, x.l);
-    }, 90);
-  });
+      clearTimeout(_scrollDebounce);
+      _scrollDebounce = setTimeout(() => {
+        if (S.DAY || S.LEGM || WIDE() || Date.now() < _progScrollUntil) return;
+        const mid = cards.scrollLeft + cards.clientWidth / 2;
+        let best = 0;
+        let bd = 1e9;
+        [...cards.children].forEach((c, j) => {
+          const d = Math.abs(c.offsetLeft + c.offsetWidth / 2 - mid);
+          if (d < bd) {
+            bd = d;
+            best = j;
+          }
+        });
+        const x = S.CARD[best];
+        if (x && (x.c !== S.cur || x.l !== S.LEG)) focus(x.c, true, x.l);
+      }, 90);
+    },
+    { passive: true }
+  );
 
   cards.onclick = e => {
     if (e.target.closest('#offb')) {
@@ -485,7 +481,9 @@ export function initCards() {
     if (WIDE() && !S.DAY && !S.LEGM) {
       const a = e.target.closest('.card2');
       const x = a && S.CARD[[...cards.children].indexOf(a)];
-      if (x && x.c !== S.cur && !e.target.closest('[data-go],[data-lg],a')) focus(x.c, true, false);
+      if (x && x.c !== S.cur && !e.target.closest('[data-go],[data-lg],[data-day],[data-sh],[data-guide],a')) {
+        focus(x.c, true, false);
+      }
     }
     const g = e.target.closest('[data-go]');
     if (g) {
@@ -550,21 +548,25 @@ export function initCards() {
     },
     { passive: true }
   );
-  cards.addEventListener('touchend', e => {
-    if (!S.DAY) return;
-    const dx = e.changedTouches[0].clientX - x0;
-    const dy = e.changedTouches[0].clientY - y0;
-    if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy) * 1.3) return;
-    if (stepSeq(dx < 0 ? 1 : -1) && cards.firstElementChild) {
-      cards.firstElementChild.animate(
-        [
-          { transform: `translateX(${dx < 0 ? 40 : -40}px)`, opacity: 0.4 },
-          { transform: 'none', opacity: 1 }
-        ],
-        { duration: 220, easing: 'cubic-bezier(.2,.8,.2,1)' }
-      );
-    }
-  });
+  cards.addEventListener(
+    'touchend',
+    e => {
+      if (!S.DAY) return;
+      const dx = e.changedTouches[0].clientX - x0;
+      const dy = e.changedTouches[0].clientY - y0;
+      if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy) * 1.3) return;
+      if (stepSeq(dx < 0 ? 1 : -1) && cards.firstElementChild) {
+        cards.firstElementChild.animate(
+          [
+            { transform: `translateX(${dx < 0 ? 40 : -40}px)`, opacity: 0.4 },
+            { transform: 'none', opacity: 1 }
+          ],
+          { duration: 220, easing: 'cubic-bezier(.2,.8,.2,1)' }
+        );
+      }
+    },
+    { passive: true }
+  );
 
   wSwipe(cards, d => {
     if (S.DAY) {

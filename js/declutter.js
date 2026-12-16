@@ -10,6 +10,8 @@ const XF_MIN_DIST = 26;
 const XF_TRIGGER_DIST = 28;
 const XF_PUSH_RADII = [26, 30, 34, 38];
 const XF_HALO_PAD = 4;
+const BASE_GAP_X = 6;
+const BASE_GAP_Y = 4;
 const ANGLE_STEPS = [0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180].map(a => (a * Math.PI) / 180);
 
 // Candidate pill offsets (px) covering N/S/E/W and diagonals at 18 / 30 / 44 / 56 px
@@ -25,17 +27,30 @@ const PILL_SHIFTS = [
   [0, -56], [0, 56], [-56, 0], [56, 0]
 ];
 
+export function cancelDeclutter() {
+  if (_dcTimer) {
+    clearTimeout(_dcTimer);
+    _dcTimer = null;
+  }
+  if (_dcRaf) {
+    cancelAnimationFrame(_dcRaf);
+    _dcRaf = 0;
+  }
+}
+
 export function schedDeclutter(delay = 0) {
   if (delay > 0) {
-    clearTimeout(_dcTimer);
+    cancelDeclutter();
     _dcTimer = setTimeout(() => {
       _dcTimer = null;
       schedDeclutter(0);
     }, delay);
     return;
   }
-  clearTimeout(_dcTimer);
-  _dcTimer = null;
+  if (_dcTimer) {
+    clearTimeout(_dcTimer);
+    _dcTimer = null;
+  }
   if (_dcRaf) return;
   _dcRaf = requestAnimationFrame(() => {
     _dcRaf = 0;
@@ -49,20 +64,21 @@ function setDir(t, d) {
   tt.options.direction = d;
   tt.options.offset =
     d === 'left'
-      ? [-t.w / 2 - 2, 0]
+      ? [-t.w / 2 - BASE_GAP_X, 0]
       : d === 'right'
-        ? [t.w / 2 + 2, 0]
+        ? [t.w / 2 + BASE_GAP_X, 0]
         : d === 'top'
-          ? [0, -t.hh / 2 - 2]
-          : [0, t.hh / 2 + 2];
-  tt.update();
+          ? [0, -t.hh / 2 - BASE_GAP_Y]
+          : [0, t.hh / 2 + BASE_GAP_Y];
+  if (typeof tt._updatePosition === 'function' && tt._map) tt._updatePosition();
+  else tt.update();
 }
 
 function baseBox(cx, cy, w, hh, tw, th, d) {
-  if (d === 'right') return { left: cx + w / 2 + 2, top: cy - th / 2, right: cx + w / 2 + 2 + tw, bottom: cy + th / 2, width: tw, height: th };
-  if (d === 'left') return { left: cx - w / 2 - 2 - tw, top: cy - th / 2, right: cx - w / 2 - 2, bottom: cy + th / 2, width: tw, height: th };
-  if (d === 'top') return { left: cx - tw / 2, top: cy - hh / 2 - 2 - th, right: cx + tw / 2, bottom: cy - hh / 2 - 2, width: tw, height: th };
-  return { left: cx - tw / 2, top: cy + hh / 2 + 2, right: cx + tw / 2, bottom: cy + hh / 2 + 2 + th, width: tw, height: th };
+  if (d === 'right') return { left: cx + w / 2 + BASE_GAP_X, top: cy - th / 2, right: cx + w / 2 + BASE_GAP_X + tw, bottom: cy + th / 2, width: tw, height: th };
+  if (d === 'left') return { left: cx - w / 2 - BASE_GAP_X - tw, top: cy - th / 2, right: cx - w / 2 - BASE_GAP_X, bottom: cy + th / 2, width: tw, height: th };
+  if (d === 'top') return { left: cx - tw / 2, top: cy - hh / 2 - BASE_GAP_Y - th, right: cx + tw / 2, bottom: cy - hh / 2 - BASE_GAP_Y, width: tw, height: th };
+  return { left: cx - tw / 2, top: cy + hh / 2 + BASE_GAP_Y, right: cx + tw / 2, bottom: cy + hh / 2 + BASE_GAP_Y + th, width: tw, height: th };
 }
 
 function overlapArea(r, p) {
@@ -84,6 +100,18 @@ function padRect(r, pad) {
   };
 }
 
+function unshiftRect(r, ox, oy) {
+  if (!ox && !oy) return r;
+  return {
+    left: r.left - ox,
+    right: r.right - ox,
+    top: r.top - oy,
+    bottom: r.bottom - oy,
+    width: r.width,
+    height: r.height
+  };
+}
+
 export function declutter() {
   const W = innerWidth;
   const H = innerHeight;
@@ -96,22 +124,10 @@ export function declutter() {
   const inBox = r => r.top >= topH + 2 && r.left >= SW + 4 && r.bottom <= H - cardsH - 2 && r.right <= W - 4;
   const onScreen = r => r.right > SW && r.left < W && r.bottom > topH && r.top < H - cardsH;
 
-  // Phase 1: reset dynamic icon offsets & tooltip styles (writes only)
+  // Phase 1: Pure DOM read batch (zero preceding writes; recover natural rects via stored offsets)
   const rawIcons = [...document.querySelectorAll('.dn,.zi .pk,.sm')];
-  rawIcons.forEach(el => {
-    if (el.style.transform) el.style.transform = '';
-    el.style.removeProperty('--ox');
-    el.style.removeProperty('--oy');
-  });
-
   const rawEls = [...document.querySelectorAll('.leaflet-tooltip.lb')];
-  rawEls.forEach(e => {
-    if (e.style.visibility) e.style.visibility = '';
-    if (e.style.marginLeft) e.style.marginLeft = '';
-    if (e.style.marginTop) e.style.marginTop = '';
-  });
 
-  // Phase 2a: measure .xf rings, .bm pins, station dots, and candidate icons (reads only)
   const xfItems = [...document.querySelectorAll('.xf')]
     .map(el => {
       const r = el.getBoundingClientRect();
@@ -135,10 +151,15 @@ export function declutter() {
 
   const iconItems = rawIcons
     .map(el => {
-      const r = el.getBoundingClientRect();
-      if (!r.width || !r.height) return null;
+      const rawR = el.getBoundingClientRect();
+      if (!rawR.width || !rawR.height) return null;
+      const ox = el._dcOx || 0;
+      const oy = el._dcOy || 0;
+      const r = unshiftRect(rawR, ox, oy);
       return {
         el,
+        ox,
+        oy,
         r,
         cx: (r.left + r.right) / 2,
         cy: (r.top + r.bottom) / 2
@@ -146,9 +167,61 @@ export function declutter() {
     })
     .filter(Boolean);
 
-  // Phase 2b: offset any .dn / .pk / .sm icon overlapping or within < 28 px of an .xf ring
-  // using inner-element CSS transform translate() (preserving Leaflet's outer translate3d)
-  const pendingWrites = [];
+  const baseMeta = S.BT.map(t => {
+    const tt = t.m.getTooltip();
+    if (!tt || !tt._container || !tt._map) return null;
+    const ownEl = t.m.getElement();
+    const own = ownEl && ownEl.getBoundingClientRect();
+    const tr = tt._container.getBoundingClientRect();
+    if (tr.width > 0 && tr.height > 0) {
+      tt._w = Math.round(tr.width);
+      tt._h = Math.round(tr.height);
+    }
+    return { t, tt, own, tr };
+  }).filter(Boolean);
+
+  const selEl = document.querySelector('.leaflet-tooltip.sel');
+  const selTx = selEl && selEl.textContent;
+
+  const pri = e => {
+    if (e.classList.contains('sel')) return 5;
+    if (e.classList.contains('lbase')) return 4;
+    if (e.classList.contains('llift')) return e.classList.contains('sh') ? 3.4 : 3.8;
+    if (e.classList.contains('lleg') && e.classList.contains('trn') && !e.classList.contains('sh')) return 3.7;
+    if (e.classList.contains('lxfer')) return 3.65;
+    if (e.classList.contains('lwk')) return 3.55;
+    if (e.classList.contains('lleg')) return 3;
+    if (e.classList.contains('mid-lb')) return 1.8;
+    return 2;
+  };
+
+  const els = rawEls
+    .filter(e => !e.classList.contains('lbase'))
+    .map(e => {
+      const isLift = e.classList.contains('llift');
+      const isLeg = e.classList.contains('lleg');
+      const isXfer = e.classList.contains('lxfer');
+      const isWk = e.classList.contains('lwk');
+      const isSh = e.classList.contains('sh');
+      const rawR = e.getBoundingClientRect();
+      const tx = e._dcTx || 0;
+      const ty = e._dcTy || 0;
+      return {
+        e,
+        tx,
+        ty,
+        pri: pri(e),
+        r0: unshiftRect(rawR, tx, ty),
+        sel: e.classList.contains('sel'),
+        wk: isWk,
+        keepVis: (isLift && !isSh) || (isLeg && e.classList.contains('trn') && !isSh) || isXfer,
+        pill: isWk || isXfer || isLeg || isLift
+      };
+    })
+    .sort((a, b) => b.pri - a.pri);
+
+  // Phase 2: Pure JS layout solver (zero DOM reads or writes)
+  const iconWrites = [];
   const iconRects = [];
 
   iconItems.forEach(item => {
@@ -190,7 +263,6 @@ export function declutter() {
           const candCy = item.cy + dy;
           let score = Math.abs(dAng) * 18 + (rad - XF_PUSH_RADII[0]) * 8;
 
-          // Hard penalty for any bounding-box overlap with .xf or its +4 px halo
           for (const x of xfItems) {
             const rawOv = overlapArea(candR, x.r);
             if (rawOv > 0) score += 50000 + rawOv * 500;
@@ -199,7 +271,6 @@ export function declutter() {
             const distXf = Math.hypot(candCx - x.cx, candCy - x.cy);
             if (distXf < XF_MIN_DIST) score += 10000 + (XF_MIN_DIST - distXf) * 200;
           }
-          // Avoid base pins & already-placed sibling icons
           for (const br of bmRects) {
             const bov = overlapArea(candR, br);
             if (bov > 0) score += 800 + bov * 20;
@@ -221,35 +292,24 @@ export function declutter() {
         }
       }
 
-      pendingWrites.push([item.el, bestDx, bestDy]);
+      if (bestDx !== item.ox || bestDy !== item.oy) {
+        iconWrites.push([item.el, bestDx, bestDy]);
+      }
       iconRects.push(bestRect);
     } else {
+      if (item.ox || item.oy) {
+        iconWrites.push([item.el, 0, 0]);
+      }
       iconRects.push(item.r);
     }
   });
 
-  // Apply all icon transform writes in one batch
-  pendingWrites.forEach(([el, dx, dy]) => {
-    el.style.setProperty('--ox', dx + 'px');
-    el.style.setProperty('--oy', dy + 'px');
-    el.style.transform = `translate(${dx}px, ${dy}px)`;
-  });
-
-  // Phase 2c: assemble obstacle rects (with +4 px halo on every .xf ring)
+  // Assemble obstacle rects (with +4 px halo on every .xf ring)
   const xfRects = xfItems.map(x => x.padded);
   const placed = [...xfRects, ...bmRects, ...stRects, ...iconRects];
 
-  const baseMeta = S.BT.map(t => {
-    const tt = t.m.getTooltip();
-    if (!tt || !tt._container || !tt._map) return null;
-    const ownEl = t.m.getElement();
-    const own = ownEl && ownEl.getBoundingClientRect();
-    const tr = tt._container.getBoundingClientRect();
-    return { t, tt, own, tr };
-  }).filter(Boolean);
-
-  // Phase 3a: resolve & apply base label flips BEFORE placing pills/sight labels
-  const flipped = [];
+  // Solve base label directions analytically before placing pills/sight labels
+  const dirWrites = [];
   baseMeta.forEach(({ t, tt, own, tr }) => {
     const cx = own ? (own.left + own.right) / 2 : tr.left;
     const cy = own ? (own.top + own.bottom) / 2 : tr.top;
@@ -283,67 +343,32 @@ export function declutter() {
       }
     }
     if (tt.options.direction !== bestD) {
-      setDir(t, bestD);
-      flipped.push({ tt, fallback: bestR });
-    } else {
-      placed.push(bestR);
+      dirWrites.push([t, bestD]);
     }
+    placed.push(bestR);
   });
 
-  // Re-measure flipped base tooltips so pill placement sees their true final rects
-  flipped.forEach(({ tt, fallback }) => {
-    const r = tt._container ? tt._container.getBoundingClientRect() : fallback;
-    placed.push(r && r.width > 0 ? r : fallback);
-  });
-
-  // Phase 3b: measure & place pills and sight labels
-  const selEl = document.querySelector('.leaflet-tooltip.sel');
-  const selTx = selEl && selEl.textContent;
-
-  const pri = e => {
-    if (e.classList.contains('sel')) return 5;
-    if (e.classList.contains('lbase')) return 4;
-    if (e.classList.contains('llift')) return e.classList.contains('sh') ? 3.4 : 3.8;
-    if (e.classList.contains('lleg') && e.classList.contains('trn') && !e.classList.contains('sh')) return 3.7;
-    if (e.classList.contains('lxfer')) return 3.65;
-    if (e.classList.contains('lwk')) return 3.55;
-    if (e.classList.contains('lleg')) return 3;
-    if (e.classList.contains('mid-lb')) return 1.8;
-    return 2;
-  };
-
-  const els = rawEls
-    .filter(e => !e.classList.contains('lbase'))
-    .map(e => {
-      const isLift = e.classList.contains('llift');
-      const isLeg = e.classList.contains('lleg');
-      const isXfer = e.classList.contains('lxfer');
-      const isWk = e.classList.contains('lwk');
-      const isSh = e.classList.contains('sh');
-      return {
-        e,
-        pri: pri(e),
-        r0: e.getBoundingClientRect(),
-        sel: e.classList.contains('sel'),
-        wk: isWk,
-        keepVis: (isLift && !isSh) || (isLeg && e.classList.contains('trn') && !isSh) || isXfer,
-        pill: isWk || isXfer || isLeg || isLift
-      };
-    })
-    .sort((a, b) => b.pri - a.pri);
-
-  els.forEach(({ e, r0, sel, wk, keepVis, pill }) => {
+  // Solve pills and sight labels
+  const pillWrites = [];
+  els.forEach(({ e, tx, ty, r0, sel, wk, keepVis, pill }) => {
     if (sel) {
       placed.push(r0);
+      if (tx || ty || e.style.visibility) pillWrites.push([e, 0, 0, '']);
       return;
     }
     if (selTx && e.textContent === selTx) {
-      e.style.visibility = 'hidden';
+      if (tx || ty || e.style.visibility !== 'hidden') pillWrites.push([e, 0, 0, 'hidden']);
       return;
     }
-    if (!r0.width || !r0.height) return;
+    if (!r0.width || !r0.height) {
+      if (tx || ty || e.style.visibility) pillWrites.push([e, 0, 0, '']);
+      return;
+    }
 
     if (pill) {
+      let nextDx = 0;
+      let nextDy = 0;
+      let nextVis = '';
       let ok = false;
       for (const [dx, dy] of PILL_SHIFTS) {
         const r = {
@@ -355,8 +380,8 @@ export function declutter() {
           height: r0.height
         };
         if (inBox(r) && !placed.some(p => hit(r, p))) {
-          if (dx) e.style.marginLeft = dx + 'px';
-          if (dy) e.style.marginTop = dy + 'px';
+          nextDx = dx;
+          nextDy = dy;
           placed.push(r);
           ok = true;
           break;
@@ -364,8 +389,6 @@ export function declutter() {
       }
 
       if (!ok) {
-        // Non-sh cableway, transit, transfer-walk, and walk pills use collision-aware
-        // scoring with strict .xf halo protection (never blindly shifting over .xf!).
         if ((keepVis || wk) && onScreen(r0)) {
           let best = null;
           let bestScore = Infinity;
@@ -394,20 +417,52 @@ export function declutter() {
             }
           }
           if (best && (keepVis || (best.xfOv === 0 && best.oob === 0))) {
-            if (best.dx) e.style.marginLeft = best.dx + 'px';
-            if (best.dy) e.style.marginTop = best.dy + 'px';
+            nextDx = best.dx;
+            nextDy = best.dy;
             placed.push(best.r);
           } else {
-            e.style.visibility = 'hidden';
+            nextVis = 'hidden';
           }
         } else {
-          e.style.visibility = 'hidden';
+          nextVis = 'hidden';
         }
+      }
+
+      if (nextDx !== tx || nextDy !== ty || e.style.visibility !== nextVis) {
+        pillWrites.push([e, nextDx, nextDy, nextVis]);
       }
       return;
     }
 
-    if (!inBox(r0) || placed.some(p => hit(r0, p))) e.style.visibility = 'hidden';
-    else placed.push(r0);
+    const nextVis = !inBox(r0) || placed.some(p => hit(r0, p)) ? 'hidden' : '';
+    if (!nextVis) placed.push(r0);
+    if (tx || ty || e.style.visibility !== nextVis) {
+      pillWrites.push([e, 0, 0, nextVis]);
+    }
+  });
+
+  // Phase 3: Pure DOM write batch (CSS custom props --ox/--oy drive transform: translate() in map.css;
+  // independent CSS translate shifts pills on GPU without touching Leaflet's style.transform)
+  iconWrites.forEach(([el, dx, dy]) => {
+    el._dcOx = dx;
+    el._dcOy = dy;
+    if (el.style.transform) el.style.transform = '';
+    if (dx || dy) {
+      el.style.setProperty('--ox', dx + 'px');
+      el.style.setProperty('--oy', dy + 'px');
+    } else {
+      el.style.removeProperty('--ox');
+      el.style.removeProperty('--oy');
+    }
+  });
+
+  dirWrites.forEach(([t, bestD]) => setDir(t, bestD));
+
+  pillWrites.forEach(([e, dx, dy, vis]) => {
+    e._dcTx = dx;
+    e._dcTy = dy;
+    const tr = dx || dy ? `${dx}px ${dy}px` : '';
+    if (e.style.translate !== tr) e.style.translate = tr;
+    if (e.style.visibility !== vis) e.style.visibility = vis;
   });
 }

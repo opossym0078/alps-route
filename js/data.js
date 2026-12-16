@@ -145,6 +145,7 @@ export async function loadCoreData() {
 
   D.routeAll = D.B.flatMap(b => rtPts(b.route));
   D.DKEYS = Object.keys(D.DAYPLAN);
+  _chronCache.clear();
   D.IDX = {};
   D.B.forEach((b, bi) => {
     b.all.forEach((s, si) => {
@@ -351,18 +352,34 @@ export function liftLabel(lf) {
   return base;
 }
 
+const _chronCache = new Map();
+
 export function chron(s) {
   const n = s[0];
+  const key = n + '|' + (s[4] || '');
+  const hit = _chronCache.get(key);
+  if (hit) return hit;
   const pos = k => (D.DAYPLAN[k] ? D.DAYPLAN[k].s.findIndex(x => x.replace(/^~/, '') === n) : -1);
   const m = String(s[4]).match(/(\d+)(?:–\d+)?\.(0[12])/);
   const k0 = m ? m[1] + '.' + m[2] : null;
-  if (k0 && pos(k0) >= 0) return [D.DKEYS.indexOf(k0), pos(k0)];
-  for (let d = 0; d < D.DKEYS.length; d++) {
-    const p = pos(D.DKEYS[d]);
-    if (p >= 0) return [d, p];
+  let res;
+  if (k0 && pos(k0) >= 0) {
+    res = [D.DKEYS.indexOf(k0), pos(k0)];
+  } else {
+    for (let d = 0; d < D.DKEYS.length; d++) {
+      const p = pos(D.DKEYS[d]);
+      if (p >= 0) {
+        res = [d, p];
+        break;
+      }
+    }
+    if (!res) {
+      const d = k0 ? D.DKEYS.indexOf(k0) : -1;
+      res = [d < 0 ? 99 : d, 999];
+    }
   }
-  const d = k0 ? D.DKEYS.indexOf(k0) : -1;
-  return [d < 0 ? 99 : d, 999];
+  _chronCache.set(key, res);
+  return res;
 }
 
 export function byC(x, y) {

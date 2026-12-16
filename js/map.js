@@ -27,28 +27,178 @@ import {
   vpParkUrl,
   vpParkObj
 } from './data.js';
-import { schedDeclutter } from './declutter.js';
+import { schedDeclutter, cancelDeclutter } from './declutter.js';
 
 const DIR_MAP = { l: 'left', r: 'right', t: 'top', b: 'bottom' };
 const ZI = 12;
 const PARK_DEDUP_KM = 0.12;
 const XFER_HUB_KM = 0.06;
+const BASE_GAP_X = 6;
+const BASE_GAP_Y = 4;
+const ANIM_DUR = 0.36;
 const HUB_ICONS = new Set(['trn', 'car', 'bus', 'pln', 'cbl']);
 const BOAT_COL = () => (DARK() ? '#58c4dc' : '#0e7490');
 
 let _drwId = 0;
 let _drwOff = null;
 let _popSeq = 0;
+let _dotClickSeq = 0;
 let _popW = 0;
 let _popH = 0;
+let _lastPopX = null;
+let _lastPopY = null;
 let _mcRect = null;
 let _placePopRaf = 0;
+let _popZoomAnim = false;
+let _suppressFlyForPop = false;
+let _pendingPrev = null;
+let _lastTrimZoom = null;
+let _lastTopH = null;
+let _lastCardsH = null;
+let _lastEqKey = '';
+
+// Persistent background route canvas group for Day & End-Leg views
+let _bgRouteGrp = null;
+let _bgRouteLines = null;
+let _bgRouteColor = null;
 
 // Lazy offline vector basemap state
 let _baseGrp = null;
 let _baseLayers = null;
 let _baseLoading = false;
 let _baseWantVis = false;
+
+function patchLeaflet() {
+  if (!window.L || L.Tooltip.prototype._etPatched) return;
+  L.Tooltip.prototype._etPatched = true;
+
+  const origUpdateContent = L.Tooltip.prototype._updateContent;
+  L.Tooltip.prototype._updateContent = function () {
+    this._w = 0;
+    this._h = 0;
+    return origUpdateContent.call(this);
+  };
+
+  L.Tooltip.prototype._setPosition = function (pos) {
+    const map = this._map;
+    const container = this._container;
+    if (!map || !container) return;
+    let dir = this.options.direction;
+    let w = this._w;
+    let h = this._h;
+    if (!w || !h) {
+      w = container.offsetWidth;
+      h = container.offsetHeight;
+      if (w > 0 && h > 0) {
+        this._w = w;
+        this._h = h;
+      }
+    }
+    const offset = L.point(this.options.offset);
+    const anchor = this._getAnchor();
+    let subX;
+    let subY;
+    if (dir === 'top') {
+      subX = w / 2;
+      subY = h;
+    } else if (dir === 'bottom') {
+      subX = w / 2;
+      subY = 0;
+    } else {
+      subY = h / 2;
+      if (dir === 'center') {
+        subX = w / 2;
+      } else if (dir === 'right') {
+        subX = 0;
+      } else if (dir === 'left') {
+        subX = w;
+      } else {
+        const centerPoint = map.latLngToContainerPoint(map.getCenter());
+        const tooltipPoint = map.layerPointToContainerPoint(pos);
+        if (tooltipPoint.x < centerPoint.x) {
+          dir = 'right';
+          subX = 0;
+        } else {
+          dir = 'left';
+          subX = w + 2 * (offset.x + anchor.x);
+        }
+      }
+    }
+    const nextPos = pos.subtract(L.point(subX, subY, true)).add(offset).add(anchor);
+    if (this._dir !== dir) {
+      if (this._dir) container.classList.remove('leaflet-tooltip-' + this._dir);
+      container.classList.add('leaflet-tooltip-' + dir);
+      this._dir = dir;
+    }
+    L.DomUtil.setPosition(container, nextPos);
+  };
+
+  const origOnZoomEnd = L.Map.prototype._onZoomTransitionEnd;
+  L.Map.prototype._animateZoom = function (center, zoom, startAnim, noUpdate) {
+    if (this._mapPane) {
+      if (startAnim) {
+        this._animatingZoom = true;
+        this._animateToCenter = center;
+        this._animateToZoom = zoom;
+        L.DomUtil.addClass(this._mapPane, 'leaflet-zoom-anim');
+      }
+      this.fire('zoomanim', { center, zoom, noUpdate });
+      if (!this._tempFireZoomEvent) {
+        this._tempFireZoomEvent = this._zoom !== this._animateToZoom;
+      }
+      this._move(this._animateToCenter, this._animateToZoom, undefined, true);
+      clearTimeout(this._zoomEndTimer);
+      this._zoomEndTimer = setTimeout(
+        L.Util.bind(this._onZoomTransitionEnd, this),
+        RM() ? 40 : 420
+      );
+    }
+  };
+  L.Map.prototype._onZoomTransitionEnd = function () {
+    clearTimeout(this._zoomEndTimer);
+    this._zoomEndTimer = null;
+    return origOnZoomEnd.call(this);
+  };
+}
+
+function stopMapAnim(map) {
+  if (!map) return;
+  map.stop();
+  if (map._animatingZoom && typeof map._onZoomTransitionEnd === 'function') {
+    map._onZoomTransitionEnd();
+  }
+}
+
+function showBgRoutes(map) {
+  if (!map || !S.rdStatic) return;
+  if (!_bgRouteGrp) {
+    _bgRouteGrp = L.layerGroup();
+    _bgRouteLines = [];
+    D.B.forEach(b =>
+      rtSegs(b.route).forEach(sg => {
+        const pl = L.polyline(sg.p, {
+          renderer: S.rdStatic,
+          color: S.GREY4,
+          weight: 2.5,
+          opacity: 0.7,
+          interactive: false
+        }).addTo(_bgRouteGrp);
+        _bgRouteLines.push(pl);
+      })
+    );
+    _bgRouteColor = S.GREY4;
+  } else if (_bgRouteColor !== S.GREY4) {
+    _bgRouteColor = S.GREY4;
+    _bgRouteLines.forEach(pl => pl.setStyle({ color: S.GREY4 }));
+  }
+  if (!map.hasLayer(_bgRouteGrp)) _bgRouteGrp.addTo(map);
+}
+
+function hideBgRoutes(map) {
+  if (_bgRouteGrp && map && map.hasLayer(_bgRouteGrp)) {
+    map.removeLayer(_bgRouteGrp);
+  }
+}
 
 export function trimSegGroup(t) {
   const map = S.map;
@@ -63,7 +213,12 @@ export function trimSegGroup(t) {
   if (t.pls) t.pls.forEach(pl => pl.setLatLngs(u));
 }
 
-export function retrimRoutes() {
+export function retrimRoutes(force = false) {
+  const map = S.map;
+  if (!map || !S.TRIMS.length) return;
+  const z = map.getZoom();
+  if (!force && _lastTrimZoom === z) return;
+  _lastTrimZoom = z;
   S.TRIMS.forEach(trimSegGroup);
 }
 
@@ -127,50 +282,69 @@ export function DRAW(cs, fs, anim = true, ov = null) {
       const Ef = fs.map(p => p._path).filter(e => e && e.isConnected);
       if (!Ec.length && !Ef.length) return;
       const D_MS = 740;
-      const an = (e, n, del, dur, ease) => {
-        e.style.transition = 'none';
-        e.style.strokeDasharray = n + ' ' + n;
-        e.style.strokeDashoffset = n;
-        e.getBoundingClientRect();
-        e.classList.remove('drw-h');
-        requestAnimationFrame(() => {
-          if (id !== _drwId) return;
-          e.style.transition = `stroke-dashoffset ${dur}ms ${ease} ${del}ms`;
-          e.style.strokeDashoffset = '0';
-        });
-        finTms.push(
-          setTimeout(() => {
-            if (e.isConnected) {
-              e.style.transition = '';
-              e.style.strokeDasharray = '';
-              e.style.strokeDashoffset = '';
-            }
-          }, del + dur + 120)
-        );
-      };
-      const seq = E => {
+      const jobs = [];
+      const zeroEls = [];
+      const prepSeq = E => {
         if (!E.length) return;
-        const raw = E.map(e => e.getTotalLength());
-        const nz = E.filter((_, i) => raw[i] > 0.5);
+        const lens = E.map(e => e.getTotalLength());
+        const nz = [];
         E.forEach((e, i) => {
-          if (raw[i] <= 0.5) e.classList.remove('drw-h');
+          if (lens[i] > 0.5) nz.push({ e, n: lens[i] + 2 });
+          else zeroEls.push(e);
         });
         if (!nz.length) return;
         if (nz.length === 1) {
-          an(nz[0], raw[E.indexOf(nz[0])] + 2, 0, D_MS, 'cubic-bezier(.25,.1,.25,1)');
+          jobs.push({ e: nz[0].e, n: nz[0].n, del: 0, dur: D_MS, ease: 'cubic-bezier(.25,.1,.25,1)' });
           return;
         }
-        const Ls = nz.map(e => e.getTotalLength() + 2);
-        const T = Ls.reduce((a, v) => a + v, 0) || 1;
+        const T = nz.reduce((a, v) => a + v.n, 0) || 1;
         let c = 0;
-        nz.forEach((e, i) => {
-          const n = Ls[i];
-          an(e, n, Math.round((D_MS * c) / T), Math.max(1, Math.round((D_MS * n) / T)), 'linear');
-          c += n;
+        nz.forEach(item => {
+          jobs.push({
+            e: item.e,
+            n: item.n,
+            del: Math.round((D_MS * c) / T),
+            dur: Math.max(1, Math.round((D_MS * item.n) / T)),
+            ease: 'linear'
+          });
+          c += item.n;
         });
       };
-      seq(Ec);
-      seq(Ef);
+      prepSeq(Ec);
+      prepSeq(Ef);
+      zeroEls.forEach(e => e.classList.remove('drw-h'));
+      if (jobs.length) {
+        // Batch all initial stroke writes, force ONE reflow, then reveal & start transitions
+        jobs.forEach(({ e, n }) => {
+          e.style.transition = 'none';
+          e.style.strokeDasharray = n + ' ' + n;
+          e.style.strokeDashoffset = n;
+        });
+        jobs[0].e.getBoundingClientRect();
+        jobs.forEach(({ e }) => e.classList.remove('drw-h'));
+        requestAnimationFrame(() => {
+          if (id !== _drwId) return;
+          jobs.forEach(({ e, del, dur, ease }) => {
+            e.style.transition = `stroke-dashoffset ${dur}ms ${ease} ${del}ms`;
+            e.style.strokeDashoffset = '0';
+          });
+        });
+        let maxEnd = 0;
+        jobs.forEach(({ del, dur }) => {
+          if (del + dur > maxEnd) maxEnd = del + dur;
+        });
+        finTms.push(
+          setTimeout(() => {
+            jobs.forEach(({ e }) => {
+              if (e.isConnected) {
+                e.style.transition = '';
+                e.style.strokeDasharray = '';
+                e.style.strokeDashoffset = '';
+              }
+            });
+          }, maxEnd + 120)
+        );
+      }
       if (ov.length) {
         const Eo = ov.map(p => p._path).filter(e => e && e.isConnected);
         finTms.push(
@@ -187,7 +361,7 @@ export function DRAW(cs, fs, anim = true, ov = null) {
   tm1 = setTimeout(() => {
     if (id !== _drwId) return;
     map.once('moveend', onMove);
-    tm2 = setTimeout(run, 1200);
+    tm2 = setTimeout(run, 650);
   }, 20);
 }
 
@@ -249,10 +423,12 @@ function setBaseVis(on) {
 }
 
 export function initMap() {
+  patchLeaflet();
   const map = L.map('map', {
     zoomControl: false,
     zoomSnap: 0.5,
     zoomDelta: 0.5,
+    zoomAnimationThreshold: 12,
     wheelPxPerZoomLevel: 100,
     wheelDebounceTime: 60
   }).setView([47.4, 11.2], 5.5);
@@ -290,6 +466,7 @@ export function initMap() {
       ...q[1],
       crossOrigin: 'anonymous',
       keepBuffer: 2,
+      updateWhenIdle: true,
       updateWhenZooming: false,
       errorTileUrl: 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=='
     });
@@ -316,7 +493,7 @@ export function initMap() {
         if (tl !== curTl) return;
         err++;
         if (err >= 3 && err > ok * 2) {
-          if (k < P.length - 1) use(k + 1);
+          if (k < P.length - 1 && navigator.onLine !== false) use(k + 1);
           else if (ok === 0) setBaseVis(true);
         }
       });
@@ -353,31 +530,59 @@ export function initMap() {
     const on12 = z >= ZI;
     const on13 = z >= 13;
     const on14 = z >= 14;
-    let ch = false;
-    if (c.classList.contains('zi') !== on12) {
-      c.classList.toggle('zi', on12);
-      ch = true;
-    }
-    if (c.classList.contains('z13') !== on13) {
-      c.classList.toggle('z13', on13);
-      ch = true;
-    }
-    if (c.classList.contains('z14') !== on14) {
-      c.classList.toggle('z14', on14);
-      ch = true;
-    }
-    if (ch) schedDeclutter(0);
+    if (c.classList.contains('zi') !== on12) c.classList.toggle('zi', on12);
+    if (c.classList.contains('z13') !== on13) c.classList.toggle('z13', on13);
+    if (c.classList.contains('z14') !== on14) c.classList.toggle('z14', on14);
   };
 
+  let movingTimer = null;
+  const startMoving = () => {
+    clearTimeout(movingTimer);
+    movingTimer = null;
+    cancelDeclutter();
+    if (!document.body.classList.contains('map-moving')) {
+      document.body.classList.add('map-moving');
+    }
+  };
+  const endMoving = () => {
+    clearTimeout(movingTimer);
+    movingTimer = setTimeout(() => {
+      movingTimer = null;
+      document.body.classList.remove('map-moving');
+    }, 100);
+  };
+
+  map.on('zoomstart movestart', startMoving);
+  map.on('zoomend moveend', endMoving);
   map.on('zoomend', () => {
     retrimRoutes();
     zIco();
+  });
+  map.on('moveend', () => {
+    if (_popZoomAnim) {
+      _popZoomAnim = false;
+      if (WIDE() && S.POPLL) placePop();
+    }
     schedDeclutter(40);
   });
-  map.on('moveend', () => schedDeclutter(40));
   map.on('move zoom', schedPlacePop);
   map.on('click', closePop);
   zIco();
+
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready
+      .then(() => {
+        map.eachLayer(l => {
+          if (l instanceof L.Tooltip) {
+            l._w = 0;
+            l._h = 0;
+            if (l._map) l._updatePosition();
+          }
+        });
+        schedDeclutter(0);
+      })
+      .catch(() => {});
+  }
   return map;
 }
 
@@ -389,11 +594,26 @@ export function eqH() {
   try {
     off = WIDE() || !!S.DAY || !!S.LEGM;
   } catch (e) {}
-  c.style.removeProperty('--eqH');
-  if (off) return;
+  if (off) {
+    if (_lastEqKey) {
+      c.style.removeProperty('--eqH');
+      _lastEqKey = '';
+    }
+    return;
+  }
   const ks = [...c.children];
-  if (ks.length < 2) return;
+  if (ks.length < 2) {
+    if (_lastEqKey) {
+      c.style.removeProperty('--eqH');
+      _lastEqKey = '';
+    }
+    return;
+  }
+  const key = innerWidth + ':' + ks.length;
+  if (key === _lastEqKey) return;
+  c.style.removeProperty('--eqH');
   c.style.setProperty('--eqH', Math.max(...ks.map(x => x.offsetHeight)) + 'px');
+  _lastEqKey = key;
 }
 
 export function curCardH() {
@@ -420,10 +640,17 @@ export function layout() {
   S.SW = w ? (parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sw')) || 400) + 20 : 0;
   if (!oh) return;
   const th = oh + 10;
-  document.documentElement.style.setProperty('--topH', th + 'px');
+  if (_lastTopH !== th) {
+    _lastTopH = th;
+    document.documentElement.style.setProperty('--topH', th + 'px');
+  }
   S.topH = w ? 0 : th;
   S.cardsH = w ? 0 : curCardH();
-  document.documentElement.style.setProperty('--cardsH', S.cardsH + 'px');
+  if (_lastCardsH !== S.cardsH) {
+    _lastCardsH = S.cardsH;
+    document.documentElement.style.setProperty('--cardsH', S.cardsH + 'px');
+  }
+  if (S.map) _mcRect = S.map.getContainer().getBoundingClientRect();
 }
 
 export function fly(bb, mz, anim) {
@@ -435,11 +662,20 @@ export function fly(bb, mz, anim) {
     paddingBottomRight: [28, S.cardsH + 20],
     maxZoom: mz
   };
-  map.stop();
-  if (!anim || RM()) return map.fitBounds(bb, { ...o, animate: false });
-  const c = map.getBounds();
-  const far = !c.pad(0.5).intersects(bb);
-  map.flyToBounds(bb, { ...o, duration: far ? 1.4 : 1, easeLinearity: 0.2 });
+  if (_suppressFlyForPop) {
+    const cz =
+      typeof map._getBoundsCenterZoom === 'function'
+        ? map._getBoundsCenterZoom(bb, o)
+        : { center: bb.getCenter(), zoom: Math.min(mz || 14, map.getBoundsZoom(bb, false)) };
+    _pendingPrev = { c: cz.center, z: cz.zoom };
+    return;
+  }
+  stopMapAnim(map);
+  if (!anim || RM()) {
+    map.fitBounds(bb, { ...o, animate: false });
+    return;
+  }
+  map.fitBounds(bb, { ...o, animate: true, duration: ANIM_DUR });
 }
 
 // Viewpoints layer
@@ -531,10 +767,10 @@ export function selVp(id) {
 }
 
 export function selDn(k) {
-  document.querySelectorAll('.dn.sel,.xf.sel').forEach(e => e.classList.remove('sel'));
+  document.querySelectorAll('.dn.sel,.xf.sel,.sm.sel').forEach(e => e.classList.remove('sel'));
   selVp(null);
   if (k != null) {
-    const e = document.querySelector(`.dn[data-i="${k}"],.xf[data-i="${k}"]`);
+    const e = document.querySelector(`.dn[data-i="${k}"],.xf[data-i="${k}"],.sm[data-i="${k}"]`);
     if (e) e.classList.add('sel');
   }
 }
@@ -667,11 +903,13 @@ function addStyledSeg(sg, fallbackCc, { lyrRoute, rOpt, on, hi, past, cls, casL,
 export function render(anim = true) {
   if (S.DAY) return renderDay(anim);
   const { lyrRoute, lyrSights, lyrBases, rdStatic } = S;
+  hideBgRoutes(S.map);
   lyrRoute.clearLayers();
   lyrSights.clearLayers();
   lyrBases.clearLayers();
   S.BT = [];
   S.TRIMS = [];
+  _lastTrimZoom = null;
 
   const act = S.cur > 0 ? D.B[S.cur - 1] : null;
   const mergedEnIdx = new Set();
@@ -788,6 +1026,7 @@ export function render(anim = true) {
       if (on && (i === 0 || (S.LEG ? j < b.en.length : j >= b.en.length || ownB(s, i)))) {
         if ((j >= b.en.length || i === 0) && !S.LEG) {
           L.polyline([b.ll, ll], {
+            renderer: rdStatic,
             color: CC(ctP(s, i)),
             opacity: 0.5,
             weight: 2,
@@ -799,7 +1038,7 @@ export function render(anim = true) {
         const m = L.marker(ll, {
           icon: L.divIcon({
             className: '',
-            html: `<div class="sm" style="--cc:var(--c-${ctP(s, i)})">${svgI(s[3], '')}</div>`,
+            html: `<div class="sm" data-i="${i}_${j}" style="--cc:var(--c-${ctP(s, i)})">${svgI(s[3], '')}</div>`,
             iconSize: [28, 28],
             iconAnchor: [14, 14]
           }),
@@ -821,8 +1060,16 @@ export function render(anim = true) {
         }).addTo(lyrSights);
         m.on('click', e => {
           L.DomEvent.stop(e);
-          S.actions.goCard && S.actions.goCard(i + 1, i > 0 && j < b.en.length);
-          setTimeout(() => showPop(i, j), 700);
+          const tok = ++_dotClickSeq;
+          const isEn = i > 0 && j < b.en.length;
+          _pendingPrev = null;
+          _suppressFlyForPop = true;
+          try {
+            S.actions.goCard && S.actions.goCard(i + 1, isEn);
+          } finally {
+            _suppressFlyForPop = false;
+          }
+          if (tok === _dotClickSeq) showPop(i, j);
         });
       }
     });
@@ -843,7 +1090,14 @@ export function render(anim = true) {
       zIndexOffset: on ? 2000 : 1000
     }).addTo(lyrBases);
     const d = DIR_MAP[b.lab] || 'right';
-    const o = d === 'left' ? [-w / 2 - 2, 0] : d === 'right' ? [w / 2 + 2, 0] : d === 'top' ? [0, -hh / 2] : [0, hh / 2];
+    const o =
+      d === 'left'
+        ? [-w / 2 - BASE_GAP_X, 0]
+        : d === 'right'
+          ? [w / 2 + BASE_GAP_X, 0]
+          : d === 'top'
+            ? [0, -hh / 2 - BASE_GAP_Y]
+            : [0, hh / 2 + BASE_GAP_Y];
     m.bindTooltip(String(b.n).split(' · ')[0], {
       permanent: true,
       direction: d,
@@ -858,12 +1112,12 @@ export function render(anim = true) {
   });
 
   renderViewpoints();
-  schedDeclutter();
+  if (!anim || RM()) schedDeclutter(0);
 }
 
 // End-leg (8.02 Budapest -> BUD) dedicated map renderer with full DRAW(), segCountrySlices() & LEGL['8.02']
 export function renderEndLeg(anim = true) {
-  const { lyrRoute, lyrSights, lyrBases, rdStatic } = S;
+  const { lyrRoute, lyrSights, lyrBases } = S;
   const lastBi = D.B.length - 1;
   const lastBase = D.B[lastBi];
   const cc = ctB(lastBi);
@@ -874,18 +1128,9 @@ export function renderEndLeg(anim = true) {
   lyrBases.clearLayers();
   S.BT = [];
   S.TRIMS = [];
+  _lastTrimZoom = null;
 
-  D.B.forEach(b =>
-    rtSegs(b.route).forEach(sg =>
-      L.polyline(sg.p, {
-        renderer: rdStatic,
-        color: S.GREY4,
-        weight: 2.5,
-        opacity: 0.7,
-        interactive: false
-      }).addTo(lyrRoute)
-    )
-  );
+  showBgRoutes(S.map);
 
   const sg8 = daySegs(D.DAYR[dk]);
   const segs = sg8.length ? sg8 : [{ p: [lastBase.ll, D.AIR_OUT], cs: [[cc, 0, 1]], kind: 'bus' }];
@@ -897,21 +1142,22 @@ export function renderEndLeg(anim = true) {
   });
   DRAW(casL, fgL, anim, ovL);
 
-  // Budapest base marker
+  // Budapest base marker (non-interactive in end-leg view)
   const hh = 32;
   const mBase = L.marker(lastBase.ll, {
     icon: L.divIcon({
       className: '',
-      html: `<div class="bm on" style="width:${hh}px;height:${hh}px;--cc:var(--c-${cc})">${D.B.length}</div>`,
+      html: `<div class="bm on" style="width:${hh}px;height:${hh}px;--cc:var(--c-${cc});cursor:default">${D.B.length}</div>`,
       iconSize: [hh, hh],
       iconAnchor: [hh / 2, hh / 2]
     }),
-    zIndexOffset: 2000
+    zIndexOffset: 2000,
+    interactive: false
   }).addTo(lyrBases);
   mBase.bindTooltip(String(lastBase.n).split(' · ')[0], {
     permanent: true,
     direction: 'left',
-    offset: [-hh / 2 - 2, 0],
+    offset: [-hh / 2 - BASE_GAP_X, 0],
     className: 'lb lbase on'
   });
   S.BT.push({ m: mBase, d: 'left', w: hh, hh });
@@ -973,8 +1219,8 @@ export function renderEndLeg(anim = true) {
   });
 
   renderViewpoints();
-  retrimRoutes();
-  schedDeclutter();
+  retrimRoutes(true);
+  if (!anim || RM()) schedDeclutter(0);
   const lls = [...segs.flatMap(sg => sg.p || []), lastBase.ll, budLl];
   fly(L.latLngBounds(lls), 13, anim);
 }
@@ -992,18 +1238,9 @@ export function renderDay(anim = true) {
   lyrBases.clearLayers();
   S.BT = [];
   S.TRIMS = [];
+  _lastTrimZoom = null;
 
-  D.B.forEach(b =>
-    rtSegs(b.route).forEach(sg =>
-      L.polyline(sg.p, {
-        renderer: rdStatic,
-        color: S.GREY4,
-        weight: 2.5,
-        opacity: 0.7,
-        interactive: false
-      }).addTo(lyrRoute)
-    )
-  );
+  showBgRoutes(S.map);
 
   const st = stopsOf(dayKey);
   const r = D.DAYR[dayKey];
@@ -1042,6 +1279,7 @@ export function renderDay(anim = true) {
     L.polyline(
       st.map(s => s.ll),
       {
+        renderer: rdStatic,
         color: CC(baseCc),
         opacity: 0.5,
         weight: 2,
@@ -1076,6 +1314,7 @@ export function renderDay(anim = true) {
       }
       if (bd > 0.25 && bp) {
         L.polyline([bp, s.ll], {
+          renderer: rdStatic,
           color: CC(ctOfPlace(s.n, baseCc)),
           opacity: 0.5,
           weight: 3,
@@ -1099,16 +1338,17 @@ export function renderDay(anim = true) {
       const m = L.marker(s.ll, {
         icon: L.divIcon({
           className: '',
-          html: `<div class="bm on" style="width:${w}px;height:${hh}px;--cc:var(--c-${ctB(s.base)})">${lab}</div>`,
+          html: `<div class="bm on" style="width:${w}px;height:${hh}px;--cc:var(--c-${ctB(s.base)});cursor:default">${lab}</div>`,
           iconSize: [w, hh],
           iconAnchor: [w / 2, hh / 2]
         }),
-        zIndexOffset: 2000
+        zIndexOffset: 2000,
+        interactive: false
       }).addTo(lyrBases);
       m.bindTooltip(s.n, {
         permanent: true,
         direction: 'right',
-        offset: [w / 2 + 2, 0],
+        offset: [w / 2 + BASE_GAP_X, 0],
         className: 'lb lbase on'
       });
       S.BT.push({ m, d: 'right', w, hh });
@@ -1140,6 +1380,7 @@ export function renderDay(anim = true) {
     const col = CC(cc);
     const isXfer = w.kind === 'xfer';
     const pCas = L.polyline(w.c, {
+      renderer: rdStatic,
       color: CAS(),
       weight: isXfer ? 6.5 : 6,
       opacity: isXfer ? 0.9 : 0.72,
@@ -1148,6 +1389,7 @@ export function renderDay(anim = true) {
       lineCap: 'round'
     }).addTo(lyrRoute);
     const pFg = L.polyline(w.c, {
+      renderer: rdStatic,
       color: col,
       weight: isXfer ? 3 : 3.2,
       dashArray: isXfer ? '3 6' : '0.5 7',
@@ -1219,6 +1461,7 @@ export function renderDay(anim = true) {
 
     const pls = [];
     const pCas = L.polyline(lf.c, {
+      renderer: rdStatic,
       color: CAS(),
       weight: 6.5,
       opacity: isBoat ? 0.88 : 0.84,
@@ -1230,6 +1473,7 @@ export function renderDay(anim = true) {
 
     if (isBoat) {
       const pBoat = L.polyline(lf.c, {
+        renderer: rdStatic,
         color: col,
         weight: 3.2,
         opacity: 0.95,
@@ -1241,6 +1485,7 @@ export function renderDay(anim = true) {
       pls.push(pBoat);
     } else if (isSnow) {
       const pSnow = L.polyline(lf.c, {
+        renderer: rdStatic,
         color: col,
         weight: 3.4,
         opacity: 0.95,
@@ -1252,6 +1497,7 @@ export function renderDay(anim = true) {
       pls.push(pSnow);
     } else {
       const pCab = L.polyline(lf.c, {
+        renderer: rdStatic,
         color: col,
         weight: 2.2,
         opacity: 0.95,
@@ -1260,6 +1506,7 @@ export function renderDay(anim = true) {
         lineJoin: 'round'
       }).addTo(lyrRoute);
       const pDot = L.polyline(lf.c, {
+        renderer: rdStatic,
         color: col,
         weight: 5.4,
         opacity: 0.95,
@@ -1466,11 +1713,28 @@ export function renderDay(anim = true) {
   });
 
   renderViewpoints();
-  retrimRoutes();
-  schedDeclutter();
+  retrimRoutes(true);
+  if (!anim || RM()) schedDeclutter(0);
 }
 
-// Popover rendering & rAF-throttled positioning (fixes legacy PREV corruption & layout thrash)
+// Popover rendering & GPU translate3d positioning (zero per-frame layout reflows)
+function clearMobilePopInline(pop) {
+  if (pop.style.left) pop.style.left = '';
+  if (pop.style.right) pop.style.right = '';
+  if (pop.style.top) pop.style.top = '';
+  if (pop.style.bottom) pop.style.bottom = '';
+  if (pop.style.width) pop.style.width = '';
+}
+
+function setDesktopPopPos(pop, x, y) {
+  const rx = Math.round(x);
+  const ry = Math.round(y);
+  if (rx === _lastPopX && ry === _lastPopY) return;
+  _lastPopX = rx;
+  _lastPopY = ry;
+  pop.style.transform = `translate3d(${rx}px, ${ry}px, 0)`;
+}
+
 function applyMobilePopPosition(pop) {
   const cards = $('#cards');
   const W = innerWidth;
@@ -1479,6 +1743,9 @@ function applyMobilePopPosition(pop) {
   const r = c && c.getBoundingClientRect();
   const cw = r ? r.width : W - 40;
   const gap = r ? Math.max(8, H - r.bottom) : 12;
+  pop.style.transform = '';
+  _lastPopX = null;
+  _lastPopY = null;
   pop.style.left = pop.style.right = (W - cw) / 2 + 'px';
   pop.style.top = 'auto';
   pop.style.width = 'auto';
@@ -1495,11 +1762,11 @@ export function refreshPopMetrics() {
   _mcRect = S.map.getContainer().getBoundingClientRect();
   if (!pop.classList.contains('on')) return;
   if (WIDE()) {
-    pop.style.bottom = 'auto';
-    pop.style.right = 'auto';
-    pop.style.width = '';
+    clearMobilePopInline(pop);
     _popW = pop.offsetWidth;
     _popH = pop.offsetHeight;
+    _lastPopX = null;
+    _lastPopY = null;
   } else {
     applyMobilePopPosition(pop);
   }
@@ -1509,12 +1776,12 @@ export function placePop() {
   const pop = $('#pop');
   if (!S.POPLL || !pop || !pop.classList.contains('on') || !S.map) return;
   if (!WIDE()) return;
-  if (pop.style.right !== 'auto' || pop.style.bottom !== 'auto' || pop.style.width === 'auto') {
-    pop.style.bottom = 'auto';
-    pop.style.right = 'auto';
-    pop.style.width = '';
+  if (pop.style.left || pop.style.top || pop.style.right || pop.style.bottom || pop.style.width) {
+    clearMobilePopInline(pop);
     _popW = pop.offsetWidth;
     _popH = pop.offsetHeight;
+    _lastPopX = null;
+    _lastPopY = null;
   }
   if (!_mcRect) _mcRect = S.map.getContainer().getBoundingClientRect();
   if (!_popW || !_popH) {
@@ -1522,20 +1789,23 @@ export function placePop() {
     _popH = pop.offsetHeight;
   }
   const pt = S.map.latLngToContainerPoint(S.POPLL);
-  pop.style.left = Math.min(innerWidth - _popW - 10, Math.max(S.SW + 20, _mcRect.left + pt.x - _popW / 2)) + 'px';
-  pop.style.top = Math.min(innerHeight - _popH - 10, Math.max(S.topH + 10, _mcRect.top + pt.y + 24)) + 'px';
+  const x = Math.min(innerWidth - _popW - 10, Math.max(S.SW + 20, _mcRect.left + pt.x - _popW / 2));
+  const y = Math.min(innerHeight - _popH - 10, Math.max(S.topH + 10, _mcRect.top + pt.y + 24));
+  setDesktopPopPos(pop, x, y);
 }
 
 export function schedPlacePop() {
-  if (_placePopRaf || !WIDE() || !S.POPLL) return;
+  if (_placePopRaf || _popZoomAnim || !WIDE() || !S.POPLL) return;
   _placePopRaf = requestAnimationFrame(() => {
     _placePopRaf = 0;
-    placePop();
+    if (!_popZoomAnim) placePop();
   });
 }
 
 export async function showPop(bi, si) {
   const seq = ++_popSeq;
+  const savedPrev = _pendingPrev;
+  _pendingPrev = null;
   const ob = typeof bi === 'object' && bi !== null;
   if (!D.placesExtraLoaded && (!ob || bi.pk || bi.hub)) {
     try {
@@ -1545,14 +1815,13 @@ export async function showPop(bi, si) {
   }
 
   const pop = $('#pop');
-  const cards = $('#cards');
   const map = S.map;
   if (!pop || !map) return;
 
   // Capture open state BEFORE modifying classList so S.PREV is never overwritten when switching A -> B
   const wasOpen = pop.classList.contains('on');
   if (!wasOpen) {
-    S.PREV = { c: map.getCenter(), z: map.getZoom() };
+    S.PREV = savedPrev || { c: map.getCenter(), z: map.getZoom() };
   }
 
   selDn(ob ? (bi.hub ? `${bi.hub.bi}_${bi.hub.si}` : null) : `${bi}_${si}`);
@@ -1702,14 +1971,9 @@ export async function showPop(bi, si) {
     .setLatLng(ll)
     .setContent(title)
     .addTo(map);
-  schedDeclutter();
 
   S.POPLL = ll;
-  if (wasOpen && !RM()) {
-    pop.classList.remove('on');
-    void pop.offsetWidth;
-  }
-  pop.classList.add('on');
+  if (!wasOpen) pop.classList.add('on');
   const closeBtn = pop.querySelector('.x');
   if (closeBtn) closeBtn.onclick = closePop;
 
@@ -1717,17 +1981,20 @@ export async function showPop(bi, si) {
   const H = innerHeight;
   let cx;
   let cy;
-  _mcRect = map.getContainer().getBoundingClientRect();
+  if (!_mcRect) _mcRect = map.getContainer().getBoundingClientRect();
 
   if (WIDE()) {
-    pop.style.bottom = 'auto';
-    pop.style.width = '';
-    pop.style.right = 'auto';
+    clearMobilePopInline(pop);
     _popW = pop.offsetWidth;
     _popH = pop.offsetHeight;
     const l = S.SW + 20;
     cx = (l + W) / 2;
     cy = Math.max(S.topH + 40, (S.topH + H) / 2 - (_popH + 26) / 2);
+    const tx = Math.min(W - _popW - 10, Math.max(S.SW + 20, cx - _popW / 2));
+    const ty = Math.min(H - _popH - 10, Math.max(S.topH + 10, cy + 24));
+    _lastPopX = null;
+    _lastPopY = null;
+    setDesktopPopPos(pop, tx, ty);
   } else {
     const pr = applyMobilePopPosition(pop);
     cx = W / 2;
@@ -1736,34 +2003,46 @@ export async function showPop(bi, si) {
 
   const z = Math.max(map.getZoom(), 14);
   const p = map.project(S.POPLL, z).subtract([cx - _mcRect.left - _mcRect.width / 2, cy - _mcRect.top - _mcRect.height / 2]);
-  map.stop();
+  stopMapAnim(map);
   if (RM()) {
+    _popZoomAnim = false;
     map.setView(map.unproject(p, z), z, { animate: false });
+    if (WIDE()) placePop();
+    schedDeclutter(0);
   } else {
-    map.flyTo(map.unproject(p, z), z, { duration: 0.8, easeLinearity: 0.25 });
+    _popZoomAnim = true;
+    map.setView(map.unproject(p, z), z, { animate: true, duration: ANIM_DUR });
   }
-  placePop();
 }
 
 export function hidePop() {
+  if (!_suppressFlyForPop) {
+    ++_dotClickSeq;
+    _pendingPrev = null;
+  }
+  _popZoomAnim = false;
+  if (_placePopRaf) {
+    cancelAnimationFrame(_placePopRaf);
+    _placePopRaf = 0;
+  }
   const pop = $('#pop');
   selDn(null);
   if (pop) {
     delete pop.dataset.vp;
     pop.classList.remove('on');
-    pop.style.left = '';
-    pop.style.right = '';
-    pop.style.top = '';
-    pop.style.bottom = '';
-    pop.style.width = '';
+    pop.style.transform = '';
+    clearMobilePopInline(pop);
   }
   S.POPLL = null;
   S.PREV = null;
   _popW = 0;
   _popH = 0;
+  _lastPopX = null;
+  _lastPopY = null;
   if (S.SELT && S.map) {
     S.map.removeLayer(S.SELT);
     S.SELT = null;
+    if (!_suppressFlyForPop) schedDeclutter(0);
   }
 }
 
@@ -1771,8 +2050,8 @@ export function closePop() {
   const pv = S.PREV;
   hidePop();
   if (pv && S.map) {
-    S.map.stop();
+    stopMapAnim(S.map);
     if (RM()) S.map.setView(pv.c, pv.z, { animate: false });
-    else S.map.flyTo(pv.c, pv.z, { duration: 0.7, easeLinearity: 0.25 });
+    else S.map.setView(pv.c, pv.z, { animate: true, duration: ANIM_DUR });
   }
 }

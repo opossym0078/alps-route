@@ -21,6 +21,7 @@ export function decodePoly5(str) {
       shift += 5;
     } while (b >= 0x20 && idx < len);
     lat += (res & 1) ? ~(res >> 1) : (res >> 1);
+    if (idx >= len) break;
 
     shift = 0;
     res = 0;

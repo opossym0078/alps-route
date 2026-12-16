@@ -763,8 +763,8 @@ def validate_section_a(v: Validator) -> None:
 
     vm = re.search(r"""const\s+V\s*=\s*['"]([^'"]+)['"]""", sw_text)
     v.check(
-        bool(vm and re.fullmatch(r"eurotour-shell-v(\d+)", vm.group(1)) and int(vm.group(1).split("-v")[1]) >= 15),
-        f"A: sw.js cache version V must be eurotour-shell-v15+, got {vm.group(1) if vm else None!r}",
+        bool(vm and re.fullmatch(r"eurotour-shell-v(\d+)", vm.group(1)) and int(vm.group(1).split("-v")[1]) >= 16),
+        f"A: sw.js cache version V must be eurotour-shell-v16+, got {vm.group(1) if vm else None!r}",
     )
 
     sm = re.search(r"const\s+SHELL\s*=\s*\[(.*?)\]", sw_text, re.DOTALL)
@@ -2067,11 +2067,315 @@ def validate_sections_c_and_d(v: Validator) -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# Section E: Performance & Smooth-Zoom Regression Guards (see AGENTS.md)
+# ---------------------------------------------------------------------------
+
+
+def strip_css_comments(src: str) -> str:
+    return re.sub(r"/\*.*?\*/", "", src, flags=re.DOTALL)
+
+
+def extract_braced_block(src: str, open_idx: int) -> str | None:
+    """Return inner contents of balanced {...} starting at src[open_idx] == '{'."""
+    if open_idx < 0 or open_idx >= len(src) or src[open_idx] != "{":
+        return None
+    depth = 0
+    in_str: str | None = None
+    i = open_idx
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if in_str:
+            if c == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if c == in_str:
+                in_str = None
+        else:
+            if c in ("'", '"', "`"):
+                in_str = c
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    return src[open_idx + 1 : i]
+        i += 1
+    return None
+
+
+def iter_css_rule_blocks(css_clean: str) -> list[tuple[str, str]]:
+    """Return list of (selector, declarations_body) pairs, recursing into @media/@supports/@container."""
+    rules: list[tuple[str, str]] = []
+    i = 0
+    n = len(css_clean)
+    while i < n:
+        while i < n and css_clean[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        start = i
+        while i < n and css_clean[i] not in "{;":
+            i += 1
+        if i >= n:
+            break
+        if css_clean[i] == ";":
+            i += 1
+            continue
+        header = css_clean[start:i].strip()
+        body = extract_braced_block(css_clean, i)
+        if body is None:
+            break
+        i += len(body) + 2
+        low_hdr = header.lower()
+        if low_hdr.startswith(("@media", "@supports", "@container", "@layer")):
+            rules.extend(iter_css_rule_blocks(body))
+        elif not low_hdr.startswith("@"):
+            rules.append((header, body))
+    return rules
+
+
+def has_active_backdrop_filter(body: str) -> bool:
+    for m in re.finditer(r"(?:^|[;\s])(?:-webkit-)?backdrop-filter\s*:\s*([^;]+)", body, re.I):
+        val = m.group(1).strip().lower()
+        if val and not val.startswith("none"):
+            return True
+    return False
+
+
+def validate_section_e(v: Validator) -> None:
+    # 1. js/map.js smooth-zoom, tileLayer, Tooltip patch, map-moving & GPU #pop guards
+    map_path = ROOT / "js" / "map.js"
+    if v.check(map_path.is_file(), "E: Missing js/map.js"):
+        map_clean = strip_js_comments(map_path.read_text(encoding="utf-8"))
+
+        v.check(
+            not re.search(r"\b(?:flyTo|flyToBounds)\s*\(", map_clean),
+            "E[Perf]: js/map.js must not call flyTo()/flyToBounds() (use GPU-composited setView/fitBounds; see AGENTS.md)",
+        )
+
+        zm = re.search(r"\bzoomAnimationThreshold\s*:\s*(\d+)", map_clean)
+        v.check(
+            bool(zm and int(zm.group(1)) >= 12),
+            f"E[Perf]: js/map.js L.map must set zoomAnimationThreshold >= 12, got {zm.group(1) if zm else None!r} (see AGENTS.md)",
+        )
+
+        tl_m = re.search(r"\bL\.tileLayer\s*\(", map_clean)
+        tl_win = map_clean[tl_m.start() : tl_m.start() + 600] if tl_m else ""
+        v.check(
+            bool(re.search(r"\bupdateWhenIdle\s*:\s*true\b", tl_win))
+            and bool(re.search(r"\bupdateWhenZooming\s*:\s*false\b", tl_win)),
+            "E[Perf]: js/map.js L.tileLayer must set updateWhenIdle: true and updateWhenZooming: false (see AGENTS.md)",
+        )
+
+        v.check(
+            bool(re.search(r"\bfunction\s+patchLeaflet\b", map_clean))
+            and len(re.findall(r"\bpatchLeaflet\s*\(", map_clean)) >= 2,
+            "E[Perf]: js/map.js must define and invoke patchLeaflet() to cache Tooltip dimensions (see AGENTS.md)",
+        )
+        v.check(
+            bool(re.search(r"\bfunction\s+stopMapAnim\b", map_clean))
+            and len(re.findall(r"\bstopMapAnim\s*\(", map_clean)) >= 2,
+            "E[Perf]: js/map.js must define and invoke stopMapAnim() before setView/fitBounds (see AGENTS.md)",
+        )
+
+        has_map_moving = (
+            bool(re.search(r"""classList\.add\(\s*['"]map-moving['"]\s*\)""", map_clean))
+            and bool(re.search(r"""classList\.remove\(\s*['"]map-moving['"]\s*\)""", map_clean))
+        )
+        v.check(
+            has_map_moving,
+            "E[Perf]: js/map.js must toggle body 'map-moving' class on zoom/move start & end (see AGENTS.md)",
+        )
+
+        v.check(
+            not re.search(r"\bvoid\s+pop\.offsetWidth\b", map_clean),
+            "E[Perf]: js/map.js must not trigger forced reflow via 'void pop.offsetWidth' (see AGENTS.md)",
+        )
+        v.check(
+            bool(re.search(r"translate3d\s*\(", map_clean)),
+            "E[Perf]: js/map.js must position desktop #pop using GPU transform translate3d(...) (see AGENTS.md)",
+        )
+
+        pp_m = re.search(r"\bexport\s+function\s+placePop\s*\([^)]*\)\s*\{", map_clean)
+        pp_body = extract_braced_block(map_clean, pp_m.end() - 1) if pp_m else None
+        v.check(
+            pp_body is not None and not re.search(r"\bpop\.style\.(?:left|top)\s*=", pp_body),
+            "E[Perf]: js/map.js placePop() must not mutate pop.style.left/top (use translate3d; see AGENTS.md)",
+        )
+
+    # 2. js/declutter.js GPU translate & cancellation guards
+    dc_path = ROOT / "js" / "declutter.js"
+    if v.check(dc_path.is_file(), "E: Missing js/declutter.js"):
+        dc_clean = strip_js_comments(dc_path.read_text(encoding="utf-8"))
+        v.check(
+            bool(re.search(r"\.style\.translate\b", dc_clean)),
+            "E[Perf]: js/declutter.js must shift pills via GPU .style.translate (see AGENTS.md)",
+        )
+        v.check(
+            not re.search(r"\.style\.margin(?:Left|Top)\b", dc_clean),
+            "E[Perf]: js/declutter.js must not write .style.marginLeft/.style.marginTop for pill shifts (see AGENTS.md)",
+        )
+        v.check(
+            bool(re.search(r"\bexport\s+function\s+cancelDeclutter\b", dc_clean)),
+            "E[Perf]: js/declutter.js must export cancelDeclutter() (see AGENTS.md)",
+        )
+
+    # 3. css/layout.css & css/tokens.css backdrop-filter guards
+    layout_path = ROOT / "css" / "layout.css"
+    if v.check(layout_path.is_file(), "E: Missing css/layout.css"):
+        layout_clean = strip_css_comments(layout_path.read_text(encoding="utf-8"))
+        layout_rules = iter_css_rule_blocks(layout_clean)
+
+        card2_blur_rules = [
+            sel
+            for sel, body in layout_rules
+            if re.search(r"(?:^|[\s,+>~])\.card2\b", sel) and has_active_backdrop_filter(body)
+        ]
+        v.check(
+            not card2_blur_rules,
+            f"E[Perf]: css/layout.css must not apply live backdrop-filter to .card2 rail (found in {card2_blur_rules}; see AGENTS.md)",
+        )
+
+        has_moving_no_blur = any(
+            "body.map-moving" in sel
+            and re.search(r"(?:^|[;\s])backdrop-filter\s*:\s*none\b", body, re.I)
+            for sel, body in layout_rules
+        )
+        v.check(
+            has_moving_no_blur,
+            "E[Perf]: css/layout.css must disable backdrop-filter: none under body.map-moving (see AGENTS.md)",
+        )
+
+    tokens_path = ROOT / "css" / "tokens.css"
+    if v.check(tokens_path.is_file(), "E: Missing css/tokens.css"):
+        tokens_clean = strip_css_comments(tokens_path.read_text(encoding="utf-8"))
+        blur_decls = re.findall(r"--lg-blur\s*:\s*([^;]+);", tokens_clean)
+        v.check(
+            bool(blur_decls) and all("saturate(" not in d.lower() for d in blur_decls),
+            f"E[Perf]: css/tokens.css --lg-blur must not include saturate() (got {blur_decls!r}; see AGENTS.md)",
+        )
+
+    # 4. css/components.css @keyframes lgpop & .card2 blur guard
+    comp_path = ROOT / "css" / "components.css"
+    if v.check(comp_path.is_file(), "E: Missing css/components.css"):
+        comp_clean = strip_css_comments(comp_path.read_text(encoding="utf-8"))
+        comp_rules = iter_css_rule_blocks(comp_clean)
+        comp_card2_blur = [
+            sel
+            for sel, body in comp_rules
+            if re.search(r"(?:^|[\s,+>~])\.card2\b", sel) and has_active_backdrop_filter(body)
+        ]
+        v.check(
+            not comp_card2_blur,
+            f"E[Perf]: css/components.css must not apply live backdrop-filter to .card2 (found in {comp_card2_blur}; see AGENTS.md)",
+        )
+
+        kf_m = re.search(r"@keyframes\s+lgpop\s*\{", comp_clean)
+        kf_body = extract_braced_block(comp_clean, kf_m.end() - 1) if kf_m else None
+        v.check(
+            kf_body is not None
+            and not re.search(r"(?<![\w-])transform\s*:", kf_body, re.I)
+            and bool(re.search(r"(?<![\w-])scale\s*:", kf_body, re.I))
+            and bool(re.search(r"(?<![\w-])opacity\s*:", kf_body, re.I)),
+            "E[Perf]: css/components.css @keyframes lgpop must animate independent scale/opacity (never transform; see AGENTS.md)",
+        )
+
+    # 5. css/map.css zoom transition, reduced-motion override, text-stroke halo & .sm.sel
+    map_css_path = ROOT / "css" / "map.css"
+    if v.check(map_css_path.is_file(), "E: Missing css/map.css"):
+        map_css_clean = strip_css_comments(map_css_path.read_text(encoding="utf-8"))
+        map_css_rules = iter_css_rule_blocks(map_css_clean)
+
+        has_zoom_trans = any(
+            ".leaflet-zoom-anim" in sel
+            and ".leaflet-zoom-animated" in sel
+            and re.search(r"\btransition\s*:[^;]*\btransform\b", body, re.I)
+            for sel, body in map_css_rules
+        )
+        v.check(
+            has_zoom_trans,
+            "E[Perf]: css/map.css must define .leaflet-zoom-anim .leaflet-zoom-animated transform transition (see AGENTS.md)",
+        )
+
+        rm_blocks = [
+            extract_braced_block(map_css_clean, m.end() - 1) or ""
+            for m in re.finditer(r"@media\s*\([^)]*prefers-reduced-motion\s*:\s*reduce[^)]*\)\s*\{", map_css_clean, re.I)
+        ]
+        has_rm_zoom = any(
+            ".leaflet-zoom-anim" in blk
+            and ".leaflet-zoom-animated" in blk
+            and bool(re.search(r"transition(?:-duration)?\s*:\s*(?:0m?s|none)\b", blk, re.I))
+            for blk in rm_blocks
+        )
+        v.check(
+            has_rm_zoom,
+            "E[Perf]: css/map.css must override .leaflet-zoom-anim .leaflet-zoom-animated under prefers-reduced-motion: reduce (see AGENTS.md)",
+        )
+
+        lb_bodies = [
+            body
+            for sel, body in map_css_rules
+            if re.fullmatch(r"\.leaflet-tooltip\.lb", sel.strip())
+        ]
+        has_lb_stroke = any(
+            re.search(r"-webkit-text-stroke\s*:", body, re.I)
+            and re.search(r"paint-order\s*:\s*stroke\s+fill\b", body, re.I)
+            for body in lb_bodies
+        )
+        v.check(
+            has_lb_stroke,
+            "E[Perf]: css/map.css .leaflet-tooltip.lb must use -webkit-text-stroke + paint-order: stroke fill (see AGENTS.md)",
+        )
+
+        v.check(
+            bool(re.search(r"\.sm\.sel\b", map_css_clean)),
+            "E[Perf]: css/map.css must define .sm.sel selection highlight rule (see AGENTS.md)",
+        )
+
+    # 6. js/ui-cards.js, js/state.js & js/main.js hot-path & interaction guards
+    cards_path = ROOT / "js" / "ui-cards.js"
+    if v.check(cards_path.is_file(), "E: Missing js/ui-cards.js"):
+        cards_clean = strip_js_comments(cards_path.read_text(encoding="utf-8"))
+        # Locate desktop card click guard excluding action buttons from triggering focus()
+        excl_matches = re.findall(r"""!\s*e\.target\.closest\(\s*['"]([^'"]+)['"]\s*\)""", cards_clean)
+        has_card_excl = any(
+            all(tok in sel for tok in ("[data-day]", "[data-sh]", "[data-guide]"))
+            for sel in excl_matches
+        )
+        v.check(
+            has_card_excl,
+            "E[Perf]: js/ui-cards.js desktop card click guard must exclude [data-day], [data-sh], and [data-guide] (see AGENTS.md)",
+        )
+
+    state_path = ROOT / "js" / "state.js"
+    if v.check(state_path.is_file(), "E: Missing js/state.js"):
+        state_clean = strip_js_comments(state_path.read_text(encoding="utf-8"))
+        ae_m = re.search(r"\bexport\s+function\s+animateEl\s*\([^)]*\)\s*\{", state_clean)
+        ae_body = extract_braced_block(state_clean, ae_m.end() - 1) if ae_m else None
+        v.check(
+            ae_body is not None and not re.search(r"\boffsetWidth\b", ae_body),
+            "E[Perf]: js/state.js animateEl() must not trigger forced reflow via offsetWidth (see AGENTS.md)",
+        )
+
+    main_path = ROOT / "js" / "main.js"
+    if v.check(main_path.is_file(), "E: Missing js/main.js"):
+        main_clean = strip_js_comments(main_path.read_text(encoding="utf-8"))
+        ovc_m = re.search(r"\bconst\s+onViewportChange\s*=\s*\(\s*\)\s*=>\s*\{", main_clean)
+        ovc_body = extract_braced_block(main_clean, ovc_m.end() - 1) if ovc_m else None
+        v.check(
+            ovc_body is not None and bool(re.search(r"\belse\s+if\s*\(\s*crossed\s*\)", ovc_body)),
+            "E[Perf]: js/main.js onViewportChange() must only re-focus map when crossing the 760px breakpoint (see AGENTS.md)",
+        )
+
+
 def main() -> int:
     v = Validator()
     validate_section_a(v)
     validate_section_b(v)
     validate_sections_c_and_d(v)
+    validate_section_e(v)
 
     for w in v.warnings:
         print(f"WARN: {w}")

@@ -13,7 +13,8 @@ import {
   escH,
   escAttr,
   animateEl,
-  setCtry
+  setCtry,
+  showToast
 } from './state.js';
 import { svgI, WAI } from './icons.js';
 import { sunset } from './geo.js';
@@ -52,7 +53,9 @@ const GTABS = ['chk', 'ref', 'bk'];
 const TABS = ['pl', 'days', 'home'];
 
 let _PIDX = null;
+const _PIDX_BY_BASE = new Map();
 let _sheetSeq = 0;
+let _sheetPopTimer = null;
 
 export function wSwipe(el, fn) {
   if (!el) return;
@@ -155,9 +158,14 @@ export const lnk = s =>
     )
     .replace(/[\w.-]+@[\w.-]+\.[a-z]{2,}/gi, m => `<a href="mailto:${m}">${m}</a>`)
     .replace(
-      /\b((?:[a-z0-9-]+\.)+(?:fr|de|ch|at|it|hu|li|com|eu|org|net|info|swiss|wien|tirol|coffee)(?:\/[\w./-]+)?)\b/gi,
-      (m, u, off, str) =>
-        str[off - 1] === '@' ? m : `<a href="https://${u}" target="_blank" rel="noopener">${u}</a>`
+      /\b((?:https?:\/\/)?(?:[a-z0-9-]+\.)+(?:fr|de|ch|at|it|hu|li|com|eu|org|net|info|swiss|wien|tirol|coffee)(?:\/[\w./-]+)?)\b/gi,
+      (m, u, off, str) => {
+        const prev = str[off - 1];
+        if (prev === '@' || prev === '"' || prev === "'" || prev === '/') return m;
+        const href = /^https?:\/\//i.test(u) ? u : `https://${u}`;
+        const label = u.replace(/^https?:\/\//i, '');
+        return `<a href="${href}" target="_blank" rel="noopener">${label}</a>`;
+      }
     );
 
 const nD = k => String(k).replace(/^0/, '');
@@ -185,12 +193,21 @@ function pidx() {
   return _PIDX;
 }
 
+function pidxForBase(bi) {
+  let list = _PIDX_BY_BASE.get(bi);
+  if (!list) {
+    list = pidx()
+      .slice()
+      .sort((a, c) => c[0].length - a[0].length || (c[1] === bi) - (a[1] === bi));
+    _PIDX_BY_BASE.set(bi, list);
+  }
+  return list;
+}
+
 function chipify(tx, bi) {
   const used = [];
   const hits = [];
-  const list = pidx()
-    .slice()
-    .sort((a, c) => c[0].length - a[0].length || (c[1] === bi) - (a[1] === bi));
+  const list = pidxForBase(bi);
   for (const [v, b, j] of list) {
     const k = tx.indexOf(v);
     if (k < 0) continue;
@@ -420,6 +437,8 @@ export function renderGuide() {
 }
 
 export async function openGuide(t = 'chk') {
+  clearTimeout(_sheetPopTimer);
+  _sheetPopTimer = null;
   const seq = ++_sheetSeq;
   const sheet = $('#sheet');
   S.SGUIDE = true;
@@ -437,7 +456,12 @@ export async function openGuide(t = 'chk') {
     if (sbd) sbd.innerHTML = '<div class="grp">Загрузка справочника…</div>';
     try {
       await ensureGuide();
-    } catch (e) {}
+    } catch (e) {
+      if (seq === _sheetSeq && sbd) {
+        sbd.innerHTML = '<div class="grp">Не удалось загрузить справочник — проверьте сеть</div>';
+      }
+      return;
+    }
     if (seq !== _sheetSeq) return;
   }
   renderGuide();
@@ -512,6 +536,8 @@ export function renderTab() {
 }
 
 export async function openSheet(i, tab, dk) {
+  clearTimeout(_sheetPopTimer);
+  _sheetPopTimer = null;
   const seq = ++_sheetSeq;
   const sheet = $('#sheet');
   S.SGUIDE = false;
@@ -547,17 +573,22 @@ export async function openSheet(i, tab, dk) {
   if (!D.placesExtraLoaded || !D.guideLoaded || !D.viewpointsLoaded) {
     const sbd = $('#sbody');
     if (sbd) sbd.innerHTML = '<div class="grp">Загрузка…</div>';
-    await Promise.all([
-      ensurePlacesExtra().catch(() => {}),
-      ensureGuide().catch(() => {}),
-      ensureViewpoints().catch(() => {})
+    const results = await Promise.allSettled([
+      ensurePlacesExtra(),
+      ensureGuide(),
+      ensureViewpoints()
     ]);
     if (seq !== _sheetSeq) return;
+    if (results.every(r => r.status === 'rejected')) {
+      showToast('Часть данных не загрузилась — проверьте сеть', 3500);
+    }
   }
   renderTab();
 }
 
 export function closeSheet() {
+  clearTimeout(_sheetPopTimer);
+  _sheetPopTimer = null;
   const sheet = $('#sheet');
   S.SGUIDE = false;
   if (!sheet) return;
@@ -615,31 +646,35 @@ export function initSheetEvents() {
       },
       { passive: true }
     );
-    sbd.addEventListener('touchend', e => {
-      if (lock !== 'x') return;
-      const dx = e.changedTouches[0].clientX - x0;
-      if (Math.abs(dx) < 50) return;
-      if (S.SGUIDE) {
-        const k = GTABS.indexOf(S.GTAB) + (dx < 0 ? 1 : -1);
-        if (k < 0 || k >= GTABS.length) return;
-        S.GTAB = GTABS[k];
-        renderGuide();
-      } else {
-        if (S.SLEG === 1) return;
-        const T = S.SDAY ? TABS.slice(0, 2) : TABS;
-        const k = T.indexOf(S.stab) + (dx < 0 ? 1 : -1);
-        if (k < 0 || k >= T.length) return;
-        S.stab = T[k];
-        renderTab();
-      }
-      sbd.animate(
-        [
-          { transform: `translateX(${dx < 0 ? 40 : -40}px)`, opacity: 0.3 },
-          { transform: 'none', opacity: 1 }
-        ],
-        { duration: 220, easing: 'cubic-bezier(.2,.8,.2,1)' }
-      );
-    });
+    sbd.addEventListener(
+      'touchend',
+      e => {
+        if (lock !== 'x') return;
+        const dx = e.changedTouches[0].clientX - x0;
+        if (Math.abs(dx) < 50) return;
+        if (S.SGUIDE) {
+          const k = GTABS.indexOf(S.GTAB) + (dx < 0 ? 1 : -1);
+          if (k < 0 || k >= GTABS.length) return;
+          S.GTAB = GTABS[k];
+          renderGuide();
+        } else {
+          if (S.SLEG === 1) return;
+          const T = S.SDAY ? TABS.slice(0, 2) : TABS;
+          const k = T.indexOf(S.stab) + (dx < 0 ? 1 : -1);
+          if (k < 0 || k >= T.length) return;
+          S.stab = T[k];
+          renderTab();
+        }
+        sbd.animate(
+          [
+            { transform: `translateX(${dx < 0 ? 40 : -40}px)`, opacity: 0.3 },
+            { transform: 'none', opacity: 1 }
+          ],
+          { duration: 220, easing: 'cubic-bezier(.2,.8,.2,1)' }
+        );
+      },
+      { passive: true }
+    );
 
     let sy;
     let sx;
@@ -656,7 +691,11 @@ export function initSheetEvents() {
         sy = t.clientY;
         sx = t.clientX;
         dyv = 0;
-        if (t.clientY <= $('#tabs').getBoundingClientRect().top) {
+        const tabsEl = $('#tabs');
+        const tabsTop = tabsEl && tabsEl.style.display !== 'none' ? tabsEl.getBoundingClientRect().top : 0;
+        const shdEl = $('#shd');
+        const headerBottom = tabsTop > 0 ? tabsTop : shdEl ? shdEl.getBoundingClientRect().bottom : 0;
+        if (headerBottom > 0 && t.clientY <= headerBottom) {
           drag = 1;
           sheet.style.transition = 'none';
         } else {
@@ -691,16 +730,20 @@ export function initSheetEvents() {
       },
       { passive: false }
     );
-    sheet.addEventListener('touchend', () => {
-      if (drag !== 1 && drag !== 3) {
+    sheet.addEventListener(
+      'touchend',
+      () => {
+        if (drag !== 1 && drag !== 3) {
+          drag = 0;
+          return;
+        }
         drag = 0;
-        return;
-      }
-      drag = 0;
-      sheet.style.transition = '';
-      if (dyv > 90) closeSheet();
-      else sheet.style.transform = '';
-    });
+        sheet.style.transition = '';
+        if (dyv > 90) closeSheet();
+        else sheet.style.transform = '';
+      },
+      { passive: true }
+    );
 
     sbd.onclick = e => {
       const ck = e.target.closest('[data-ck]');
@@ -752,9 +795,13 @@ export function initSheetEvents() {
         if (!S.VP_ON) {
           S.VP_ON = true;
           lsSet('eurotour_vp', '1');
+          syncVpBtn();
         }
-        syncVpBtn();
-        setTimeout(() => showPop({ vp: 1, v: it.v, d: it.d, ll: it.v.ll, n: it.v.n }), 120);
+        clearTimeout(_sheetPopTimer);
+        _sheetPopTimer = setTimeout(() => {
+          _sheetPopTimer = null;
+          showPop({ vp: 1, v: it.v, d: it.d, ll: it.v.ll, n: it.v.n });
+        }, 120);
         return;
       }
       const r = e.target.closest('.pl,.pc');
@@ -762,7 +809,11 @@ export function initSheetEvents() {
       closeSheet();
       const j = +r.dataset.j;
       const pb = r.dataset.b != null ? +r.dataset.b : S.sb;
-      setTimeout(() => showPop(pb, j), 120);
+      clearTimeout(_sheetPopTimer);
+      _sheetPopTimer = setTimeout(() => {
+        _sheetPopTimer = null;
+        showPop(pb, j);
+      }, 120);
     };
 
     wSwipe(sbd, d => {
