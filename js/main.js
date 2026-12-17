@@ -1,9 +1,33 @@
-// Eurotour · ES-module entry point, boot sequence, Android back bridge & global UX handlers
+// Eurotour · ES-module entry point, multi-trip switcher, boot sequence & global UX handlers
 
-import { S, $, DARK, WIDE, RM, TD0, TODAY, showToast } from './state.js';
-import { D, loadCoreData, ensurePlacesExtra, ensureViewpoints, ensureGuide } from './data.js';
+import {
+  S,
+  $,
+  DARK,
+  WIDE,
+  RM,
+  TODAY,
+  escAttr,
+  lsSet,
+  setCtry,
+  resolveAutoTrip,
+  setActiveTripState,
+  showToast
+} from './state.js';
+import {
+  D,
+  isSingleBase,
+  getTripSeq,
+  bumpTripSeq,
+  loadTripsRegistry,
+  loadTripCore,
+  ensurePlacesExtra,
+  ensureViewpoints,
+  ensureGuide
+} from './data.js';
 import {
   initMap,
+  resetMapForTrip,
   layout,
   render,
   renderEndLeg,
@@ -14,11 +38,12 @@ import {
   refreshPopMetrics,
   placePop
 } from './map.js';
-import { openGuide, closeSheet, initSheetEvents } from './ui-sheet.js';
+import { openGuide, closeSheet, resetSheetCache, initSheetEvents, wSwipe } from './ui-sheet.js';
 import {
   CI,
   initStrip,
   initCards,
+  resetCardsScroll,
   selectDay,
   exitDay,
   openLeg,
@@ -30,7 +55,7 @@ import {
 } from './ui-cards.js';
 import { initWeather } from './weather.js';
 import { initGps } from './gps.js';
-import { initOffline } from './offline.js';
+import { initOffline, resetOfflineForTrip, updOff } from './offline.js';
 
 // Global error safety boundary (graceful toast, throttled, never silent crash)
 let _lastErrToast = 0;
@@ -66,7 +91,7 @@ function eurotourBack() {
     return 1;
   }
   if (S.DAY && D.DAYPLAN && D.DAYPLAN[S.DAY]) {
-    exitDay(D.DAYPLAN[S.DAY].b + 1);
+    exitDay(isSingleBase() ? 0 : D.DAYPLAN[S.DAY].b + 1);
     return 1;
   }
   if (S.LEGM) {
@@ -90,9 +115,334 @@ function applyTheme() {
   if (S.setTiles) S.setTiles();
 }
 
+function curTripIdx() {
+  return S.TRIP ? S.TRIPS.findIndex(t => t.id === S.TRIP.id) : 0;
+}
+
+function renderTripHeader(trip) {
+  if (!trip) return;
+  document.title = trip.docTitle || trip.titleLong || 'Eurotour';
+  const hLong = $('#top h1 .h-long');
+  const hShort = $('#top h1 .h-short');
+  const hMin = $('#top h1 .h-min');
+  const hDates = $('#top h1 > span');
+  if (hLong) hLong.textContent = trip.titleLong || trip.titleShort || '';
+  if (hShort) hShort.textContent = trip.titleShort || trip.titleLong || '';
+  if (hMin) hMin.textContent = trip.titleMin || trip.titleShort || '';
+  if (hDates) hDates.textContent = trip.dates || '';
+
+  const multi = S.TRIPS.length > 1;
+  document.body.classList.toggle('has-multi-trip', multi);
+  const idx = curTripIdx();
+
+  const prevBtn = $('#tripPrev');
+  const nextBtn = $('#tripNext');
+  if (prevBtn) {
+    prevBtn.hidden = !multi;
+    prevBtn.disabled = idx <= 0;
+    const pt = idx > 0 ? S.TRIPS[idx - 1] : null;
+    prevBtn.title = pt ? pt.titleShort || pt.titleLong || '' : '';
+    prevBtn.setAttribute('aria-label', pt ? `Поездка: ${pt.titleShort}` : 'Предыдущая поездка');
+  }
+  if (nextBtn) {
+    nextBtn.hidden = !multi;
+    nextBtn.disabled = idx < 0 || idx >= S.TRIPS.length - 1;
+    const nt = idx >= 0 && idx < S.TRIPS.length - 1 ? S.TRIPS[idx + 1] : null;
+    nextBtn.title = nt ? nt.titleShort || nt.titleLong || '' : '';
+    nextBtn.setAttribute('aria-label', nt ? `Поездка: ${nt.titleShort}` : 'Следующая поездка');
+  }
+
+  const peekL = $('#tripPeekL');
+  const peekR = $('#tripPeekR');
+  if (peekL) {
+    const pt = multi && idx > 0 ? S.TRIPS[idx - 1] : null;
+    peekL.hidden = !pt;
+    if (pt) {
+      peekL.style.setProperty('--peek-c', `var(--c-${pt.cc || 'fr'})`);
+      peekL.setAttribute('aria-label', `Поездка: ${pt.titleShort || pt.id}`);
+    }
+  }
+  if (peekR) {
+    const nt = multi && idx >= 0 && idx < S.TRIPS.length - 1 ? S.TRIPS[idx + 1] : null;
+    peekR.hidden = !nt;
+    if (nt) {
+      peekR.style.setProperty('--peek-c', `var(--c-${nt.cc || 'fr'})`);
+      peekR.setAttribute('aria-label', `Поездка: ${nt.titleShort || nt.id}`);
+    }
+  }
+
+  const dots = $('#tripDots');
+  if (dots) {
+    dots.hidden = !multi;
+    if (multi) {
+      dots.innerHTML = S.TRIPS.map((t, i) => {
+        const on = i === idx;
+        const lbl = escAttr(t.titleShort || t.id);
+        return `<button class="tdot${on ? ' on' : ''}" type="button" role="tab" aria-selected="${on}" data-trip="${escAttr(t.id)}" aria-label="${lbl}" title="${lbl}"><i></i></button>`;
+      }).join('');
+    }
+  }
+
+  const todayBtn = $('#todayBtn');
+  if (todayBtn) {
+    const hasToday = !!(S.ACTIVE_TODAY_TRIP && S.ACTIVE_TODAY_KEY);
+    todayBtn.hidden = !hasToday;
+    if (hasToday) {
+      todayBtn.title = `${S.ACTIVE_TODAY_TRIP.titleShort} · ${S.ACTIVE_TODAY_KEY}`;
+    }
+  }
+}
+
+function animateTopSlide(dir) {
+  if (RM()) return;
+  const topEl = $('#top');
+  if (!topEl || typeof topEl.animate !== 'function') return;
+  topEl.animate(
+    [
+      { transform: `translate3d(${dir > 0 ? 28 : -28}px, 0, 0)`, opacity: 0.72 },
+      { transform: 'translate3d(0, 0, 0)', opacity: 1 }
+    ],
+    { duration: 220, easing: 'cubic-bezier(.22, 1, .36, 1)' }
+  );
+}
+
+function kickLazyPreloads(trip, seq) {
+  ensureViewpoints(trip)
+    .then(() => {
+      if (seq === getTripSeq()) renderViewpoints();
+    })
+    .catch(() => {});
+  ensurePlacesExtra(trip).catch(() => {});
+  ensureGuide(trip).catch(() => {});
+  initWeather();
+}
+
+export async function switchTrip(
+  tripId,
+  { selectToday = false, anim = true, userInitiated = false, dayKey = null, slideDir = 0 } = {}
+) {
+  const trip = S.TRIPS.find(t => t.id === tripId);
+  if (!trip) return false;
+  if (userInitiated) lsSet('eurotour_last_trip', trip.id);
+
+  const prevIdx = curTripIdx();
+  const nextIdx = S.TRIPS.indexOf(trip);
+  const dir = slideDir || (prevIdx >= 0 && nextIdx !== prevIdx ? (nextIdx > prevIdx ? 1 : -1) : 0);
+
+  const seq = bumpTripSeq(trip.id);
+  resetMapForTrip();
+  resetSheetCache();
+  resetOfflineForTrip();
+
+  S.DAY = null;
+  S.lastDay = null;
+  S.LEGM = null;
+  S.LEGD = false;
+  S.cur = 0;
+  S.LEG = false;
+
+  setActiveTripState(trip, S.TRIPS);
+  setCtry(trip.cc || 'fr');
+  renderTripHeader(trip);
+  if (dir) animateTopSlide(dir);
+
+  try {
+    await loadTripCore(trip, seq);
+  } catch (err) {
+    if (seq !== getTripSeq()) return false;
+    console.error('[Eurotour] Trip switch load failed:', err);
+    showToast('Не удалось загрузить данные поездки — проверьте сеть', 4200);
+    return false;
+  }
+  if (seq !== getTripSeq()) return false;
+
+  initStrip();
+  initCards();
+  updOff();
+  layout();
+
+  const targetDay = dayKey || (selectToday && TODAY && D.DAYPLAN[TODAY] ? TODAY : null);
+  if (targetDay && D.DAYPLAN[targetDay]) {
+    if (isSingleBase()) {
+      selectDay(targetDay, anim);
+    } else {
+      const ti = D.B.map((b, i) => (b.days.some(d => d.d === targetDay) ? i : -1))
+        .filter(i => i >= 0)
+        .pop();
+      if (ti >= 0) focus(ti + 1, false);
+      selectDay(targetDay, anim);
+    }
+  } else {
+    resetCardsScroll();
+    focus(0, anim, false);
+    requestAnimationFrame(() => {
+      if (seq === getTripSeq() && !S.DAY && S.cur === 0) resetCardsScroll();
+    });
+  }
+  syncVpBtn();
+
+  requestAnimationFrame(() => {
+    if (seq !== getTripSeq()) return;
+    setTimeout(() => {
+      if (seq === getTripSeq()) kickLazyPreloads(trip, seq);
+    }, 0);
+  });
+  return true;
+}
+
+function stepTrip(delta) {
+  if (S.TRIPS.length < 2) return;
+  const idx = curTripIdx();
+  const next = S.TRIPS[idx + delta];
+  if (!next) return;
+  switchTrip(next.id, { userInitiated: true, slideDir: delta });
+}
+
+function initTripCarousel() {
+  const topEl = $('#top');
+  const prevBtn = $('#tripPrev');
+  const nextBtn = $('#tripNext');
+  const peekL = $('#tripPeekL');
+  const peekR = $('#tripPeekR');
+  const dots = $('#tripDots');
+
+  if (prevBtn) prevBtn.onclick = () => stepTrip(-1);
+  if (nextBtn) nextBtn.onclick = () => stepTrip(1);
+  if (peekL) peekL.onclick = () => stepTrip(-1);
+  if (peekR) peekR.onclick = () => stepTrip(1);
+  if (dots) {
+    dots.onclick = e => {
+      const b = e.target.closest('[data-trip]');
+      if (!b || !b.dataset.trip) return;
+      if (S.TRIP && S.TRIP.id === b.dataset.trip) return;
+      switchTrip(b.dataset.trip, { userInitiated: true });
+    };
+  }
+
+  if (!topEl) return;
+
+  // Desktop horizontal trackpad wheel swipe on #top
+  wSwipe(topEl, d => {
+    if (S.TRIPS.length > 1) stepTrip(d);
+  });
+
+  // Mobile tactile horizontal swipe with live translate3d rubberband feedback
+  let active = false;
+  let lock = null;
+  let sx = 0;
+  let sy = 0;
+  let dx = 0;
+  let t0 = 0;
+  let resetTimer = null;
+
+  const clearDragStyles = () => {
+    clearTimeout(resetTimer);
+    resetTimer = null;
+    topEl.style.transition = '';
+    topEl.style.transform = '';
+    if (peekL) peekL.style.transform = '';
+    if (peekR) peekR.style.transform = '';
+  };
+
+  topEl.addEventListener(
+    'touchstart',
+    e => {
+      if (WIDE() || S.TRIPS.length < 2 || e.touches.length !== 1) {
+        active = false;
+        return;
+      }
+      // On narrow cover screens where #strip overflows horizontally, let #strip scroll unimpeded
+      const stripEl = e.target.closest && e.target.closest('#strip');
+      if (stripEl && stripEl.scrollWidth > stripEl.clientWidth + 2) {
+        active = false;
+        return;
+      }
+      clearDragStyles();
+      const t = e.touches[0];
+      sx = t.clientX;
+      sy = t.clientY;
+      dx = 0;
+      t0 = Date.now();
+      lock = null;
+      active = true;
+    },
+    { passive: true }
+  );
+
+  topEl.addEventListener(
+    'touchmove',
+    e => {
+      if (!active || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      const ddx = t.clientX - sx;
+      const ddy = t.clientY - sy;
+      if (!lock) {
+        if (Math.abs(ddx) > 10 || Math.abs(ddy) > 10) {
+          if (Math.abs(ddx) > Math.abs(ddy) * 1.2) {
+            lock = 'x';
+            topEl.style.transition = 'none';
+          } else {
+            lock = 'y';
+            active = false;
+            return;
+          }
+        } else {
+          return;
+        }
+      }
+      if (lock === 'x') {
+        if (e.cancelable) e.preventDefault();
+        dx = ddx;
+        const idx = curTripIdx();
+        const atEdge = (dx > 0 && idx <= 0) || (dx < 0 && idx >= S.TRIPS.length - 1);
+        const eff = atEdge ? dx * 0.24 : Math.max(-110, Math.min(110, dx * 0.72));
+        topEl.style.transform = `translate3d(${eff.toFixed(1)}px, 0, 0)`;
+        if (!atEdge && dx > 0 && peekL && !peekL.hidden) {
+          peekL.style.transform = `translate3d(${Math.min(10, dx * 0.12).toFixed(1)}px, 0, 0)`;
+        } else if (!atEdge && dx < 0 && peekR && !peekR.hidden) {
+          peekR.style.transform = `translate3d(${Math.max(-10, dx * 0.12).toFixed(1)}px, 0, 0)`;
+        }
+      }
+    },
+    { passive: false }
+  );
+
+  const finishDrag = () => {
+    if (!active || lock !== 'x') {
+      active = false;
+      lock = null;
+      return;
+    }
+    active = false;
+    lock = null;
+    if (peekL) peekL.style.transform = '';
+    if (peekR) peekR.style.transform = '';
+
+    const dt = Date.now() - t0;
+    const dir = dx < 0 ? 1 : -1;
+    const idx = curTripIdx();
+    const target = S.TRIPS[idx + dir];
+    const shouldSwitch = !!target && (Math.abs(dx) >= 48 || (Math.abs(dx) >= 28 && dt < 240));
+
+    if (shouldSwitch) {
+      clearDragStyles();
+      switchTrip(target.id, { userInitiated: true, slideDir: dir });
+    } else if (RM()) {
+      clearDragStyles();
+    } else {
+      topEl.style.transition = 'transform .22s cubic-bezier(.22, 1, .36, 1)';
+      topEl.style.transform = 'translate3d(0, 0, 0)';
+      resetTimer = setTimeout(clearDragStyles, 240);
+    }
+  };
+
+  topEl.addEventListener('touchend', finishDrag, { passive: true });
+  topEl.addEventListener('touchcancel', finishDrag, { passive: true });
+}
+
 function initInteractions() {
   // Subtle haptics on interactive taps
-  const HAPTIC_SEL = 'button,.btn,.dy,.sg,.pl,.x,.tabs button,a,.card2';
+  const HAPTIC_SEL = 'button,.btn,.dy,.sg,.pl,.x,.tabs button,a,.card2,.tdot,.trip-arr,.trip-peek';
   const hz = n => {
     try {
       if (window.EurotourApp) {
@@ -157,7 +507,15 @@ function initInteractions() {
       const pop = $('#pop');
       if ((sheet && sheet.classList.contains('on')) || (pop && pop.classList.contains('on'))) return;
       const dir = e.key === 'ArrowRight' ? 1 : -1;
-      if (S.DAY) {
+      if (isSingleBase()) {
+        const idx = S.DAY ? S.CARD.findIndex(x => x.d === S.DAY) : 0;
+        const nextIdx = Math.max(0, Math.min(S.CARD.length - 1, idx + dir));
+        if (nextIdx !== idx) {
+          if (nextIdx === 0) exitDay(0, true);
+          else selectDay(S.CARD[nextIdx].d, true);
+          e.preventDefault();
+        }
+      } else if (S.DAY) {
         if (stepSeq(dir)) e.preventDefault();
       } else if (S.LEGM) {
         const next = S.LEGM + dir;
@@ -222,7 +580,7 @@ function initResizeSync() {
       const pop = $('#pop');
       const popOpen = !!(pop && pop.classList.contains('on'));
       if (popOpen) {
-        if (!S.DAY && !S.LEGM && crossed) {
+        if ((!S.DAY || isSingleBase()) && !S.LEGM && crossed) {
           toCard(S.cur, false);
           requestAnimationFrame(() => toCard(S.cur, false));
         }
@@ -231,6 +589,7 @@ function initResizeSync() {
       } else if (crossed) {
         if (S.DAY) {
           selectDay(S.DAY, false);
+          if (isSingleBase()) requestAnimationFrame(() => toCard(S.cur, false));
         } else if (S.LEGM) {
           openLeg(S.LEGM, false, S.LEGD);
         } else {
@@ -270,9 +629,49 @@ function initResizeSync() {
   );
 }
 
+const FALLBACK_TRIP = {
+  id: 'eurotour',
+  titleLong: 'Eurotour · 7 стран',
+  titleShort: 'Eurotour · 7 стран',
+  titleMin: 'Eurotour',
+  dates: '20.01–8.02',
+  docTitle: 'Eurotour · 20 янв – 8 фев 2027',
+  cc: 'fr',
+  tz: 'Europe/Berlin',
+  tzOffset: 1,
+  startIso: '2027-01-20T12:45:00+03:00',
+  endIso: '2027-02-08T23:59:59+01:00',
+  dataDir: './data',
+  chkKey: 'eurotour_chk_v3',
+  chkFallback: 'alps_chk_v3',
+  offKey: 'eurotour_off_v3',
+  offFallback: 'alps_off_v3',
+  wxKey: 'alps_wx3',
+  offEstMb: 43,
+  singleBase: false
+};
+
 async function boot() {
+  let trips = [];
   try {
-    await loadCoreData();
+    trips = await loadTripsRegistry();
+  } catch (err) {
+    console.warn('[Eurotour] trips.json load failed, using fallback:', err);
+  }
+  if (!trips || !trips.length) trips = [FALLBACK_TRIP];
+  S.TRIPS = trips;
+
+  const auto = resolveAutoTrip(trips);
+  S.ACTIVE_TODAY_TRIP = auto.activeTrip;
+  S.ACTIVE_TODAY_KEY = auto.activeDayKey;
+  const initialTrip = auto.trip || trips[0];
+  const bootSeq = bumpTripSeq(initialTrip.id);
+  setActiveTripState(initialTrip, trips);
+  setCtry(initialTrip.cc || 'fr');
+  renderTripHeader(initialTrip);
+
+  try {
+    await loadTripCore(initialTrip, bootSeq);
   } catch (err) {
     console.error('[Eurotour] Core data load failed:', err);
     showToast('Не удалось загрузить данные маршрута — проверьте сеть и обновите страницу', 8000);
@@ -290,7 +689,7 @@ async function boot() {
 
   addEventListener('themechange', () => {
     applyTheme();
-    if (S.LEGM === D.B.length) renderEndLeg(false);
+    if (!isSingleBase() && S.LEGM === D.B.length) renderEndLeg(false);
     else render(false);
   });
 
@@ -307,14 +706,21 @@ async function boot() {
   const vpBtn = $('#vpBtn');
   if (vpBtn) vpBtn.onclick = toggleViewpoints;
 
-  if (TD0 && D.DAYPLAN[TD0]) {
-    const todayBtn = $('#todayBtn');
-    if (todayBtn) {
-      todayBtn.hidden = false;
-      todayBtn.onclick = () => selectDay(TD0);
-    }
+  const todayBtn = $('#todayBtn');
+  if (todayBtn) {
+    todayBtn.onclick = () => {
+      const at = S.ACTIVE_TODAY_TRIP;
+      const dk = S.ACTIVE_TODAY_KEY;
+      if (!at || !dk) return;
+      if (S.TRIP && S.TRIP.id === at.id) {
+        if (D.DAYPLAN[dk]) selectDay(dk);
+      } else {
+        switchTrip(at.id, { dayKey: dk, anim: true, userInitiated: true });
+      }
+    };
   }
 
+  initTripCarousel();
   initStrip();
   initCards();
   initSheetEvents();
@@ -325,14 +731,16 @@ async function boot() {
 
   layout();
 
-  const ti = TODAY
-    ? D.B.map((b, i) => (b.days.some(d => d.d === TODAY) ? i : -1))
+  if (TODAY && D.DAYPLAN[TODAY]) {
+    if (isSingleBase()) {
+      selectDay(TODAY, false);
+    } else {
+      const ti = D.B.map((b, i) => (b.days.some(d => d.d === TODAY) ? i : -1))
         .filter(i => i >= 0)
-        .pop()
-    : -1;
-  if (ti >= 0 && D.DAYPLAN[TODAY]) {
-    focus(ti + 1, false);
-    selectDay(TODAY, false);
+        .pop();
+      if (ti >= 0) focus(ti + 1, false);
+      selectDay(TODAY, false);
+    }
   } else {
     focus(0, false);
   }
@@ -343,8 +751,13 @@ async function boot() {
   if (go) {
     setTimeout(() => {
       try {
-        const k = TODAY && D.DAYPLAN[TODAY] ? TODAY : null;
-        if (go === 'today' && k) selectDay(k);
+        if (go === 'today' && S.ACTIVE_TODAY_TRIP && S.ACTIVE_TODAY_KEY) {
+          if (S.TRIP && S.TRIP.id === S.ACTIVE_TODAY_TRIP.id) {
+            if (D.DAYPLAN[S.ACTIVE_TODAY_KEY]) selectDay(S.ACTIVE_TODAY_KEY);
+          } else {
+            switchTrip(S.ACTIVE_TODAY_TRIP.id, { dayKey: S.ACTIVE_TODAY_KEY, anim: true });
+          }
+        }
         if (go === 'book') openGuide('bk');
         history.replaceState(null, '', location.pathname);
       } catch (x) {}
@@ -354,12 +767,7 @@ async function boot() {
   // Kick off background lazy preloads AFTER first map paint (basemap.json loads ONLY if offline/tileerror)
   requestAnimationFrame(() => {
     setTimeout(() => {
-      ensureViewpoints()
-        .then(() => renderViewpoints())
-        .catch(() => {});
-      ensurePlacesExtra().catch(() => {});
-      ensureGuide().catch(() => {});
-      initWeather();
+      if (bootSeq === getTripSeq()) kickLazyPreloads(initialTrip, bootSeq);
     }, 0);
   });
 }

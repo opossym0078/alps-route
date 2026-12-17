@@ -46,9 +46,11 @@ export function hv(a, b) {
   return 12742 * Math.asin(Math.min(1, Math.sqrt(x)));
 }
 
-export function sunset(k, ll) {
+const _DAYS_BEFORE_MON = [0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+
+export function sunset(k, ll, tzOffset = 1) {
   const [dd, mm] = k.split('.').map(Number);
-  const n = mm === 1 ? dd : 31 + dd;
+  const n = (_DAYS_BEFORE_MON[mm] || 0) + dd;
   const Bb = 2 * Math.PI * (n - 81) / 364;
   const eot = 9.87 * Math.sin(2 * Bb) - 7.53 * Math.cos(Bb) - 1.5 * Math.sin(Bb);
   const de = 23.44 * Math.sin(2 * Math.PI * (n - 81) / 365) * Math.PI / 180;
@@ -58,7 +60,8 @@ export function sunset(k, ll) {
       (Math.sin(-0.833 * Math.PI / 180) - Math.sin(f) * Math.sin(de)) /
         (Math.cos(f) * Math.cos(de))
     ) * 180 / Math.PI;
-  const m = Math.round(720 - 4 * ll[1] - eot + 4 * H + 60);
+  const off = Number.isFinite(tzOffset) ? tzOffset : 1;
+  const m = Math.round(720 - 4 * ll[1] - eot + 4 * H + off * 60);
   return Math.floor(m / 60) + ':' + String(m % 60).padStart(2, '0');
 }
 

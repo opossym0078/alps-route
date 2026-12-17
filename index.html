@@ -28,7 +28,11 @@
 <div id="map"></div>
 
 <header id="top">
-  <h1><i class="ht"><i class="h-long">Eurotour · 7 стран</i><i class="h-short">Eurotour · 7 стран</i><i class="h-min">Eurotour</i></i><span>20.01–8.02</span></h1>
+  <div class="trip-hd">
+    <button class="trip-arr" id="tripPrev" type="button" aria-label="Предыдущая поездка" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
+    <h1><i class="ht"><i class="h-long">Eurotour · 7 стран</i><i class="h-short">Eurotour · 7 стран</i><i class="h-min">Eurotour</i></i><span>20.01–8.02</span></h1>
+    <button class="trip-arr" id="tripNext" type="button" aria-label="Следующая поездка" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+  </div>
   <div class="tb">
     <button class="btn btn-secondary btn-icon" id="guideBtn" aria-label="Справочник, чеклист и брони"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="8" height="4" x="8" y="2" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg></button>
     <button class="btn btn-secondary btn-icon" id="vpBtn" aria-label="Фототочки на карте" aria-pressed="true" title="Фототочки по дороге"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg></button>
@@ -37,7 +41,10 @@
     <button class="btn btn-secondary btn-icon" id="fitBtn" aria-label="Весь маршрут"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg></button>
   </div>
   <div id="strip"></div>
+  <div class="trip-dots" id="tripDots" role="tablist" aria-label="Поездки" hidden></div>
 </header>
+<button class="trip-peek trip-peek-l" id="tripPeekL" type="button" hidden aria-label="Предыдущая поездка"></button>
+<button class="trip-peek trip-peek-r" id="tripPeekR" type="button" hidden aria-label="Следующая поездка"></button>
 
 <div id="cards"></div>
 <div id="pop"></div>

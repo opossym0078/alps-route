@@ -17,6 +17,28 @@ let RUN = false;
 let done = 0;
 let bytes = 0;
 let fail = 0;
+let _offRunSeq = 0;
+let _offInited = false;
+
+function offMeta() {
+  const t = S.TRIP;
+  return {
+    id: (t && t.id) || 'eurotour',
+    key: (t && t.offKey) || 'eurotour_off_v3',
+    fallback: t ? t.offFallback : 'alps_off_v3',
+    estMb: (t && t.offEstMb) || STATIC_ESTIMATE_MB
+  };
+}
+
+export function resetOfflineForTrip() {
+  RUN = false;
+  ++_offRunSeq;
+  LIST = null;
+  done = 0;
+  bytes = 0;
+  fail = 0;
+  updOff();
+}
 
 const isNativeApp = () => !!window.EurotourApp || /EurotourApp/.test(navigator.userAgent);
 
@@ -45,21 +67,29 @@ function tileList() {
 
   const lines = [
     ...D.B.flatMap(b => rtSegs(b.route).map(sg => sg.p)),
-    ...Object.values(D.DAYR || {}).flatMap(r => daySegs(r).map(sg => sg.p))
+    ...Object.values(D.DAYR || {}).flatMap(r => daySegs(r).map(sg => sg.p)),
+    ...(D.WALK || []).map(w => w.c),
+    ...(D.LIFT || []).map(lf => lf.c)
   ].filter(l => l && l.length);
+
+  const pts = [
+    ...D.B.map(b => b.ll),
+    ...D.B.flatMap(b => b.all.map(s => [s[1], s[2]]))
+  ].filter(Boolean);
 
   let a0 = 90;
   let a1 = -90;
   let o0 = 180;
   let o1 = -180;
-  lines.forEach(l =>
-    l.forEach(p => {
-      if (p[0] < a0) a0 = p[0];
-      if (p[0] > a1) a1 = p[0];
-      if (p[1] < o0) o0 = p[1];
-      if (p[1] > o1) o1 = p[1];
-    })
-  );
+  const expand = p => {
+    if (p[0] < a0) a0 = p[0];
+    if (p[0] > a1) a1 = p[0];
+    if (p[1] < o0) o0 = p[1];
+    if (p[1] > o1) o1 = p[1];
+  };
+  lines.forEach(l => l.forEach(expand));
+  pts.forEach(expand);
+  if (a0 > a1 || o0 > o1) return (LIST = []);
   a0 -= 0.2;
   a1 += 0.2;
   o0 -= 0.2;
@@ -84,10 +114,6 @@ function tileList() {
       if (i % 4 === 0 || i === l.length - 1) box(p[0], p[1], 2.2, 12);
     })
   );
-  const pts = [
-    ...D.B.map(b => b.ll),
-    ...D.B.flatMap(b => b.all.map(s => [s[1], s[2]]))
-  ];
   pts.forEach(p => {
     box(p[0], p[1], 2.2, 13);
     box(p[0], p[1], 1.0, 14);
@@ -101,9 +127,10 @@ export function updOff() {
   if (!el) return;
   const sp = el.querySelector('span');
   const em = el.querySelector('em');
+  const meta = offMeta();
   let sv = null;
   try {
-    sv = JSON.parse(lsGet('eurotour_off_v3', 'alps_off_v3') || 'null');
+    sv = JSON.parse(lsGet(meta.key, meta.fallback) || 'null');
   } catch (e) {}
 
   el.classList.remove('done');
@@ -125,7 +152,7 @@ export function updOff() {
     if (em) em.textContent = `${Math.floor((sv.done / sv.n) * 100)}%`;
   } else {
     if (sp) sp.textContent = 'Сохранить карту для офлайна';
-    const estMb = LIST ? Math.round((LIST.length * 18) / 1024) : STATIC_ESTIMATE_MB;
+    const estMb = LIST ? Math.max(1, Math.round((LIST.length * 18) / 1024)) : meta.estMb;
     if (em) em.textContent = `~${estMb} МБ`;
   }
 }
@@ -154,6 +181,8 @@ export async function offToggle() {
     navigator.storage.persist().catch(() => {});
   }
 
+  const meta = offMeta();
+  const runToken = ++_offRunSeq;
   RUN = true;
   done = 0;
   bytes = 0;
@@ -168,13 +197,15 @@ export async function offToggle() {
   try {
     c = native ? null : await caches.open('tiles-pre');
   } catch (e) {
-    RUN = false;
-    updOff();
-    showToast('Не удалось открыть хранилище кэша', 4000);
+    if (runToken === _offRunSeq) {
+      RUN = false;
+      updOff();
+      showToast('Не удалось открыть хранилище кэша', 4000);
+    }
     return;
   }
-  if (!RUN) {
-    updOff();
+  if (!RUN || runToken !== _offRunSeq) {
+    if (runToken === _offRunSeq) updOff();
     return;
   }
   const t = S.curTile ? S.curTile() : { url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', st: 'osm', sd: 'abc' };
@@ -189,12 +220,13 @@ export async function offToggle() {
       .replace('{y}', y);
 
   const worker = async () => {
-    while (RUN && i < L.length) {
+    while (RUN && runToken === _offRunSeq && i < L.length) {
       const j = i++;
       const [z, x, y] = L[j].split('/');
       const key = TKEY(t.st, z, x, y);
       if (c) {
         const hit = await c.match(key);
+        if (runToken !== _offRunSeq) return;
         if (hit) {
           bytes += +(hit.headers.get('x-size') || 0);
           done++;
@@ -209,8 +241,10 @@ export async function offToggle() {
           cache: 'no-store',
           credentials: 'omit'
         });
+        if (runToken !== _offRunSeq) return;
         if (r.ok) {
           const b = await r.blob();
+          if (runToken !== _offRunSeq) return;
           bytes += b.size;
           if (c) {
             await c.put(
@@ -224,9 +258,11 @@ export async function offToggle() {
           fail++;
         }
       } catch (e) {
+        if (runToken !== _offRunSeq) return;
         fail++;
         if (!navigator.onLine) RUN = false;
       }
+      if (runToken !== _offRunSeq) return;
       done++;
       const elapsed = Date.now() - t0;
       if (done % (native && elapsed < 25 ? 20 : 1) === 0 || done === L.length) updOff();
@@ -239,10 +275,13 @@ export async function offToggle() {
   };
 
   await Promise.all([worker(), worker()]);
+  if (runToken !== _offRunSeq) return;
   const ok = done - fail;
-  const full = done >= L.length && ok > 0 && fail < L.length * 0.2;
+  const full = L.length > 0 && done >= L.length && ok > 0 && fail < L.length * 0.2;
+  if (done > 0) {
+    lsSet(meta.key, JSON.stringify({ n: L.length, done, b: bytes, fail, full, t: Date.now() }));
+  }
   RUN = false;
-  lsSet('eurotour_off_v3', JSON.stringify({ n: L.length, done, b: bytes, fail, full, t: Date.now() }));
   updOff();
   showToast(
     full
@@ -255,6 +294,11 @@ export async function offToggle() {
 }
 
 export function initOffline() {
+  if (_offInited) {
+    updOff();
+    return;
+  }
+  _offInited = true;
   if (SWOK) {
     const hadController = !!navigator.serviceWorker.controller;
     let prompted = false;

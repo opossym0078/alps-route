@@ -1,8 +1,8 @@
-// Eurotour · Live weather (Open-Meteo batched primary + MET Norway fallback, CET UTC+1)
+// Eurotour · Live weather (Open-Meteo batched primary + MET Norway fallback, per-trip TZ)
 
 import { S, $, iso, TODAY, lsGet, lsSet } from './state.js';
 import { svgI } from './icons.js';
-import { D } from './data.js';
+import { D, getTripSeq } from './data.js';
 
 export const SRC = {
   'Франция': ['Météo-France', 'https://meteofrance.com/'],
@@ -12,23 +12,22 @@ export const SRC = {
   'Австрия · Тироль': ['GeoSphere Austria', 'https://www.geosphere.at/'],
   'Австрия · Зальцкаммергут': ['GeoSphere Austria', 'https://www.geosphere.at/'],
   'Италия': ['Meteo Alto Adige', 'https://meteo.provincia.bz.it/'],
-  'Венгрия': ['HungaroMet (OMSZ)', 'https://www.met.hu/']
+  'Венгрия': ['HungaroMet (OMSZ)', 'https://www.met.hu/'],
+  'Турция': ['MGM Türkiye', 'https://www.mgm.gov.tr/']
 };
 
 export const CAM = {
   '1': ['Веб-камеры Jungfrau / First', 'https://www.jungfrau.ch/en-gb/live/webcams/'],
-  '3': ['Камеры Nordkette', 'https://nordkette.com/en/webcams.html'],
-  '4': ['Перевалы Юж. Тироля', 'https://traffic.provincia.bz.it/'],
-  '5': ['Перевалы Венето (Giau)', 'https://www.venetostrade.it/']
+  '3': ['Перевалы Юж. Тироля', 'https://traffic.provincia.bz.it/'],
+  '4': ['Перевалы Венето (Giau)', 'https://www.venetostrade.it/']
 };
 
 export const MT = {
   '1': { n: 'Гриндельвальд · First', ll: [46.6606, 8.0536], el: 2168 },
   '2': { n: 'Зёльден · Gaislachkogl', ll: [46.9425, 10.9675], el: 3048 },
-  '3': { n: 'Инсбрук · Hafelekar', ll: [47.3125, 11.3839], el: 2256 },
-  '4': { n: 'Сечеда · Одле', ll: [46.6001, 11.7243], el: 2519 },
-  '5': { n: 'Тре Чиме · Auronzo', ll: [46.6122, 12.2939], el: 2320 },
-  '6': { n: 'Дахштайн · Five Fingers', ll: [47.5286, 13.692], el: 2100 }
+  '3': { n: 'Сечеда · Одле', ll: [46.6001, 11.7243], el: 2519 },
+  '4': { n: 'Тре Чиме · Auronzo', ll: [46.6122, 12.2939], el: 2320 },
+  '5': { n: 'Дахштайн · Five Fingers', ll: [47.5286, 13.692], el: 2100 }
 };
 
 export const WC = c =>
@@ -122,10 +121,11 @@ export function fmtD(x, k) {
   };
 }
 
-function metDaily(j) {
+function metDaily(j, tzOffset = 1) {
   const g = {};
+  const off = Number.isFinite(tzOffset) ? tzOffset : 1;
   j.properties.timeseries.forEach(t => {
-    const d = new Date(Date.parse(t.time) + 1 * 36e5);
+    const d = new Date(Date.parse(t.time) + off * 36e5);
     const k = d.toISOString().slice(0, 10);
     const h = d.getUTCHours();
     const o = g[k] || (g[k] = { mx: -99, mn: 99, mm: 0, c: [] });
@@ -159,25 +159,29 @@ function metDaily(j) {
 }
 
 export function dayWx(i, d) {
-  if (!S.WX) return '';
+  if (!S.WX || !S.WX.b) return '';
+  const isEuro = !S.TRIP || S.TRIP.id === 'eurotour';
   const f = fmtD(S.WX.b[i], iso(d));
-  const m = MT[i] && fmtD(S.WX.m[i], iso(d));
+  const m = isEuro && MT[i] && S.WX.m && fmtD(S.WX.m[i], iso(d));
   if (!f) return '';
   return `<div class="sdw">${svgI('thr')}<span><b>${f.mx}° / ${f.mn}°</b> ${f.c}${f.p != null ? ` · осадки ${f.p}` : ''}${m ? `<br><small>${MT[i].n} (${MT[i].el} м): ${m.mx}° / ${m.mn}°, ${m.c}</small>` : ''}</span></div>`;
 }
 
 export function srcLinks(i) {
   const b = D.B[i];
-  const s = SRC[b.c] || ['Open-Meteo', 'https://open-meteo.com/'];
+  if (!b) return '';
+  const isEuro = !S.TRIP || S.TRIP.id === 'eurotour';
+  const cKey = String(b.c || '');
+  const s = SRC[cKey] || SRC[cKey.split(' · ')[0]] || ['Open-Meteo', 'https://open-meteo.com/'];
   const l = [`<a href="${s[1]}" target="_blank" rel="noopener">${s[0]}</a>`];
-  if (CAM[i]) l.push(`<a href="${CAM[i][1]}" target="_blank" rel="noopener">${CAM[i][0]}</a>`);
-  if (MT[i]) {
+  if (isEuro && CAM[i]) l.push(`<a href="${CAM[i][1]}" target="_blank" rel="noopener">${CAM[i][0]}</a>`);
+  if (isEuro && MT[i]) {
     const [a, o] = MT[i].ll;
     l.push(
       `<a href="https://www.meteoblue.com/ru/weather/week/${a.toFixed(3)}N${o.toFixed(3)}E" target="_blank" rel="noopener">Meteoblue · ${MT[i].n}</a>`
     );
   }
-  return `<div class="src"><b>Официальный прогноз и камеры</b>${l.join('')}<small>${
+  return `<div class="src"><b>${isEuro ? 'Официальный прогноз и камеры' : 'Официальный прогноз'}</b>${l.join('')}<small>${
     S.WX
       ? `Прогноз в карточках: ${S.WX.src || 'Open-Meteo'}, обновлено ${new Date(S.WX.t).toLocaleString('ru', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}`
       : 'Живой прогноз появится за 16 дней до даты'
@@ -185,7 +189,7 @@ export function srcLinks(i) {
 }
 
 export function paintWx() {
-  if (!S.WX) return;
+  if (!S.WX || !S.WX.b) return;
   D.B.forEach((b, i) => {
     const ks = b.days.map(d => iso(d.d));
     const k = TODAY && b.days.some(d => d.d === TODAY) ? iso(TODAY) : ks[0];
@@ -202,7 +206,7 @@ export function paintWx() {
           : `<b>${mn === mx ? mx : `${mn}…${mx}`}°</b><small>${f.c}</small>`;
     }
   });
-  if (S.DAY && S.actions.refreshDayCard) S.actions.refreshDayCard();
+  if (S.actions.refreshDayCard) S.actions.refreshDayCard();
   const sheet = $('#sheet');
   if (sheet && sheet.classList.contains('on') && !S.SGUIDE && S.actions.renderTab) {
     S.actions.renderTab();
@@ -210,9 +214,23 @@ export function paintWx() {
 }
 
 export async function loadWx() {
+  const trip = S.TRIP;
+  const seq = getTripSeq();
+  const isEuro = !trip || trip.id === 'eurotour';
+  const tzName = (trip && trip.tz) || 'Europe/Berlin';
+  const tzOffset = trip && Number.isFinite(trip.tzOffset) ? trip.tzOffset : 1;
+  const wxKey = (trip && trip.wxKey) || 'eurotour_wx3';
+  const wxFallback = (trip && trip.wxFallback) || (isEuro ? 'alps_wx3' : null);
+  const bases = D.B.map(b => b.ll);
+
+  S.WX = null;
+  S.WXERR = false;
+
+  if (!bases.length) return;
+
   try {
-    const cached = JSON.parse(lsGet('eurotour_wx3', 'alps_wx3') || 'null');
-    if (cached && Array.isArray(cached.b) && cached.b.length === D.B.length) {
+    const cached = JSON.parse(lsGet(wxKey, wxFallback) || 'null');
+    if (cached && Array.isArray(cached.b) && cached.b.length === bases.length) {
       S.WX = cached;
       paintWx();
       if (Date.now() - cached.t < 3 * 36e5) return;
@@ -221,40 +239,45 @@ export async function loadWx() {
 
   if (navigator.onLine === false) {
     S.WXERR = true;
-    if (S.DAY && S.actions.refreshDayCard) S.actions.refreshDayCard();
+    if (S.actions.refreshDayCard) S.actions.refreshDayCard();
     return;
   }
 
+  const tzParam = encodeURIComponent(tzName);
   const q = (pts, el) =>
-    `https://api.open-meteo.com/v1/forecast?latitude=${pts.map(p => p[0]).join(',')}&longitude=${pts.map(p => p[1]).join(',')}${el ? '&elevation=' + el.join(',') : ''}&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code&timezone=Europe%2FVienna&forecast_days=16`;
-  const mk = Object.keys(MT);
+    `https://api.open-meteo.com/v1/forecast?latitude=${pts.map(p => p[0]).join(',')}&longitude=${pts.map(p => p[1]).join(',')}${el ? '&elevation=' + el.join(',') : ''}&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code&timezone=${tzParam}&forecast_days=16`;
+  const mk = isEuro ? Object.keys(MT) : [];
 
-  // Primary: Open-Meteo (2 batched requests, 6s AbortController timeout)
+  // Primary: Open-Meteo (batched requests, 6s AbortController timeout)
   const om = async () => {
     const ac = new AbortController();
     const to = setTimeout(() => ac.abort(), 6000);
     try {
-      const [rb, rm] = await Promise.all([
-        fetch(q(D.B.map(b => b.ll)), { signal: ac.signal }).then(r => {
-          if (!r.ok) throw new Error('OM HTTP ' + r.status);
-          return r.json();
-        }),
-        fetch(
-          q(
-            mk.map(k => MT[k].ll),
-            mk.map(k => MT[k].el)
-          ),
-          { signal: ac.signal }
-        )
-          .then(r => (r.ok ? r.json() : []))
-          .catch(() => [])
-      ]);
-      if (!Array.isArray(rb)) throw new Error('OM unexpected payload');
-      const m = {};
-      [].concat(rm).forEach((x, j) => {
-        m[mk[j]] = x;
+      const baseReq = fetch(q(bases), { signal: ac.signal }).then(r => {
+        if (!r.ok) throw new Error('OM HTTP ' + r.status);
+        return r.json();
       });
-      return { b: rb, m, src: 'Open-Meteo' };
+      const mtReq = mk.length
+        ? fetch(
+            q(
+              mk.map(k => MT[k].ll),
+              mk.map(k => MT[k].el)
+            ),
+            { signal: ac.signal }
+          )
+            .then(r => (r.ok ? r.json() : []))
+            .catch(() => [])
+        : Promise.resolve([]);
+      const [rb, rm] = await Promise.all([baseReq, mtReq]);
+      const bArr = Array.isArray(rb) ? rb : rb && rb.daily ? [rb] : null;
+      if (!bArr || bArr.length !== bases.length) throw new Error('OM unexpected payload');
+      const m = {};
+      if (mk.length) {
+        (Array.isArray(rm) ? rm : rm && rm.daily ? [rm] : []).forEach((x, j) => {
+          if (mk[j]) m[mk[j]] = x;
+        });
+      }
+      return { b: bArr, m, src: 'Open-Meteo' };
     } finally {
       clearTimeout(to);
     }
@@ -274,15 +297,17 @@ export async function loadWx() {
             if (!r.ok) throw new Error('MET HTTP ' + r.status);
             return r.json();
           })
-          .then(metDaily);
-      const bRes = await Promise.allSettled(D.B.map(x => one(x.ll)));
+          .then(j => metDaily(j, tzOffset));
+      const bRes = await Promise.allSettled(bases.map(ll => one(ll)));
       const b = bRes.map(r => (r.status === 'fulfilled' ? r.value : null));
       if (!b.some(Boolean)) throw new Error('MET all bases failed');
       const m = {};
-      const mRes = await Promise.allSettled(mk.map(k => one(MT[k].ll, MT[k].el)));
-      mRes.forEach((r, j) => {
-        m[mk[j]] = r.status === 'fulfilled' ? r.value : null;
-      });
+      if (mk.length) {
+        const mRes = await Promise.allSettled(mk.map(k => one(MT[k].ll, MT[k].el)));
+        mRes.forEach((r, j) => {
+          m[mk[j]] = r.status === 'fulfilled' ? r.value : null;
+        });
+      }
       return { b, m, src: 'MET Norway (yr.no)' };
     } finally {
       clearTimeout(to);
@@ -296,24 +321,31 @@ export async function loadWx() {
     } catch (e) {
       r = await met();
     }
+    const wxObj = { t: Date.now(), ...r };
+    lsSet(wxKey, JSON.stringify(wxObj));
+    if (seq !== getTripSeq()) return;
     S.WXERR = false;
-    S.WX = { t: Date.now(), ...r };
-    lsSet('eurotour_wx3', JSON.stringify(S.WX));
+    S.WX = wxObj;
     paintWx();
   } catch (e) {
+    if (seq !== getTripSeq()) return;
     S.WXERR = true;
     if (S.WX) {
       paintWx();
-    } else if (S.DAY && S.actions.refreshDayCard) {
+    } else if (S.actions.refreshDayCard) {
       S.actions.refreshDayCard();
     }
   }
 }
 
+let _wxOnlineBound = false;
 export function initWeather() {
-  addEventListener('online', () => {
-    S.WXERR = false;
-    loadWx();
-  });
+  if (!_wxOnlineBound) {
+    _wxOnlineBound = true;
+    addEventListener('online', () => {
+      S.WXERR = false;
+      loadWx();
+    });
+  }
   loadWx();
 }

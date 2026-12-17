@@ -4,10 +4,12 @@ import {
   S,
   $,
   WIDE,
+  RM,
   TD0,
   iso,
   dtf,
   isPast,
+  escH,
   animateEl,
   setCtry
 } from './state.js';
@@ -15,6 +17,7 @@ import { svgI } from './icons.js';
 import { sunset, rtPts, dayPts } from './geo.js';
 import {
   D,
+  isSingleBase,
   ctB,
   shortN,
   nw,
@@ -50,6 +53,23 @@ export const CI = c => S.CARD.findIndex(x => x.c === c);
 
 let _scrollDebounce = null;
 let _progScrollUntil = 0;
+let _toCardRaf = 0;
+let _snapRestoreTimer = null;
+
+export function resetCardsScroll() {
+  cancelAnimationFrame(_toCardRaf);
+  _toCardRaf = 0;
+  clearTimeout(_scrollDebounce);
+  clearTimeout(_snapRestoreTimer);
+  _snapRestoreTimer = null;
+  _progScrollUntil = Date.now() + 260;
+  const cards = $('#cards');
+  if (!cards) return;
+  cards.style.scrollSnapType = '';
+  cards.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+  cards.scrollTop = 0;
+  cards.scrollLeft = 0;
+}
 
 function animateCards(dx = 0, baseDelay = 0) {
   const cards = $('#cards');
@@ -90,15 +110,25 @@ export function markStrip() {
 export function initStrip() {
   const strip = $('#strip');
   if (!strip) return;
-  strip.innerHTML = D.B.map(
-    (b, i) =>
-      `<div class="sg" style="--n:${b.days.length}" data-i="${i + 1}">${b.days
-        .map(
-          d =>
-            `<button class="dy${isPast(d.d) ? ' past' : ''}${d.d === TD0 ? ' now' : ''}" data-d="${d.d}" aria-label="${d.d} · ${d.t}"></button>`
-        )
-        .join('')}<small>${b.days[0].d.split('.')[0]}</small></div>`
-  ).join('');
+  if (isSingleBase() && D.B.length) {
+    const b0 = D.B[0];
+    strip.innerHTML = (b0.days || [])
+      .map(
+        (d, idx) =>
+          `<div class="sg" style="--n:1" data-i="${idx + 1}" data-d="${d.d}"><button class="dy${isPast(d.d) ? ' past' : ''}${d.d === TD0 ? ' now' : ''}" data-d="${d.d}" aria-label="${d.d} · ${escH(d.t)}"></button><small>${d.d.split('.')[0]}</small></div>`
+      )
+      .join('');
+  } else {
+    strip.innerHTML = D.B.map(
+      (b, i) =>
+        `<div class="sg" style="--n:${b.days.length}" data-i="${i + 1}">${b.days
+          .map(
+            d =>
+              `<button class="dy${isPast(d.d) ? ' past' : ''}${d.d === TD0 ? ' now' : ''}" data-d="${d.d}" aria-label="${d.d} · ${escH(d.t)}"></button>`
+          )
+          .join('')}<small>${b.days[0].d.split('.')[0]}</small></div>`
+    ).join('');
+  }
 
   document.querySelectorAll('#strip .dy').forEach(e => {
     if (D.DAYPLAN[e.dataset.d]) e.style.setProperty('--g', dayGrad(e.dataset.d));
@@ -107,7 +137,11 @@ export function initStrip() {
   strip.onclick = e => {
     const s = e.target.closest('.dy');
     if (s) {
-      S.DAY === s.dataset.d ? exitDay(D.DAYPLAN[S.DAY].b + 1) : selectDay(s.dataset.d);
+      if (S.DAY === s.dataset.d) {
+        exitDay(isSingleBase() ? 0 : D.DAYPLAN[S.DAY].b + 1);
+      } else {
+        selectDay(s.dataset.d);
+      }
     }
   };
 }
@@ -146,7 +180,21 @@ export function elvHtml(k, walk) {
   );
 }
 
-export function dayCard(k) {
+function dayWxHtml(k, p, b) {
+  const f = S.WX && S.WX.b && fmtD(S.WX.b[p.b], iso(k));
+  const wic = f ? WIc(f.w) : svgI('thr');
+  const tzOff = S.TRIP && Number.isFinite(S.TRIP.tzOffset) ? S.TRIP.tzOffset : 1;
+  const ss = sunset(k, b.ll, tzOff);
+  const wx = f
+    ? `<b class="v">${f.mx}° / ${f.mn}°</b><small>${f.mn <= 1 ? 'гололёд' : 'прогноз'} · закат ${ss}</small>`
+    : `<b class="v">${b.w}</b><small>норма · закат ${ss}</small>`;
+  const wxd = S.WXERR
+    ? `<i class="wxd" title="Нет сети${f ? ' · прогноз от ' + dtf(S.WX.t) : ''}" aria-label="нет сети"></i>`
+    : '';
+  return `${wic}<span>${wx}</span>${wxd}`;
+}
+
+export function dayCard(k, { inline = false, dayNum = 0 } = {}) {
   const p = D.DAYPLAN[k];
   const b = D.B[p.b];
   const d = b.days.find(x => x.d === k);
@@ -156,9 +204,11 @@ export function dayCard(k) {
   const wkm = WALK_DAY_KM(k);
   const wup = WALK_DAY_UP(k);
   const wkmS = wkm >= 0.3 ? wkm.toFixed(1).replace('.', ',') : '';
+  const hasBoat = (D.LIFT || []).some(l => l.d === k && l.kind === 'boat');
+  const isBoat = p.mode === 'boat';
   const dk = !r.km || p.walk === 1;
   const isBus = p.mode === 'bus';
-  const isTrn = p.mode === 'trn' || isBus;
+  const isTrn = p.mode === 'trn' || isBus || isBoat;
   const wmin =
     wkm > 0
       ? Math.max(5, Math.round(((wkm / 4.2) * 60 + (wup > 50 ? (wup / 600) * 60 : 0)) / 5) * 5)
@@ -167,32 +217,45 @@ export function dayCard(k) {
   const wmm = wmin % 60;
   const wtS = wh ? (wmm ? `${wh} ч ${wmm} мин` : `${wh} ч`) : `${wmm} мин`;
   const upS = wup > 50 ? ` ↑${wup} м` : '';
-  const drv = dk
-    ? wkmS
-      ? `<b class="v">${wkmS} км</b><small>${wtS}${upS ? ' ·' + upS : ' пешком'}</small>`
-      : `<b class="v">пешком</b><small>и метро</small>`
-    : isTrn
-      ? `<b class="v">${D.TRN_DAY[k] || r.km + ' км'}</b><small>${wkmS ? `+${wkmS} км${upS}` : isBus ? 'автобус / такси' : 'поезда / канатки'}</small>`
-      : wkmS
-        ? `<b class="v">${r.km} км · ${durS(r)}</b><small>+${wkmS} км${upS ? ' ·' + upS : ' пешком'}</small>`
-        : `<b class="v">${r.km} км</b><small>${dur(r)}</small>`;
+  const drv = isBoat
+    ? `<b class="v">${D.TRN_DAY[k] || (r.km ? r.km + ' км' : 'паром')}</b><small>${wkmS ? `+${wkmS} км${upS} пешком` : 'паром и пешком'}</small>`
+    : dk
+      ? wkmS
+        ? `<b class="v">${wkmS} км</b><small>${wtS}${upS ? ' ·' + upS : hasBoat ? ' · паром' : ' пешком'}</small>`
+        : `<b class="v">пешком</b><small>${hasBoat ? 'и паром' : 'и транспорт'}</small>`
+      : isTrn
+        ? `<b class="v">${D.TRN_DAY[k] || r.km + ' км'}</b><small>${wkmS ? `+${wkmS} км${upS}` : hasBoat ? 'паром / транспорт' : isBus ? 'автобус / такси' : 'поезда / канатки'}</small>`
+        : wkmS
+          ? `<b class="v">${r.km} км · ${durS(r)}</b><small>+${wkmS} км${upS ? ' ·' + upS : ' пешком'}</small>`
+          : `<b class="v">${r.km} км</b><small>${dur(r)}</small>`;
 
-  const f = S.WX && fmtD(S.WX.b[p.b], iso(k));
-  const wic = f ? WIc(f.w) : svgI('thr');
-  const ss = sunset(k, b.ll);
-  const wx = f
-    ? `<b class="v">${f.mx}° / ${f.mn}°</b><small>${f.mn <= 1 ? 'гололёд' : 'прогноз'} · закат ${ss}</small>`
-    : `<b class="v">${b.w}</b><small>норма · закат ${ss}</small>`;
-  const wxd = S.WXERR
-    ? `<i class="wxd" title="Нет сети${f ? ' · прогноз от ' + dtf(S.WX.t) : ''}" aria-label="нет сети"></i>`
-    : '';
   const ix0 = S.SEQ.findIndex(x => x.d === k);
   const last = ix0 === S.SEQ.length - 1;
-  const drvIco = dk ? 'wlk' : isBus ? 'bus' : isTrn ? 'trn' : 'car';
+  const drvIco = isBoat ? 'boat' : dk ? (hasBoat && !wkmS ? 'boat' : 'wlk') : isBus ? 'bus' : isTrn ? 'trn' : 'car';
 
-  return `<article class="card2" data-ctry="${ctB(p.b)}"><div class="chd"><div class="num numc" style="--cc:var(--c-${ctB(p.b)})">${dd}</div><div><div class="nm one">${d.t}</div><div class="sub one">${d.wd}, ${dd} <i class="mf">${monFull(k)}</i><i class="ms">${monShort(k)}</i> · ${k === '8.02' ? 'вылет из Будапешта (BUD)' : 'ночь: ' + shortN(b.n)}</div></div><button class="x" data-xday aria-label="К базе">${svgI('x', '')}</button></div>
-<div class="row dr2"><div>${svgI(drvIco)}<span>${drv}</span></div><div>${wic}<span>${wx}</span>${wxd}</div></div>${k === TD0 && nowLine(k) ? `<div class="nowl" data-k="${k}">${nowLine(k)}</div>` : ''}${elvHtml(k, p.walk === 1)}
-<div class="acts"><button class="btn btn-primary" data-dsh="${k}" data-t="pl">Места <span>${cnt}</span></button><button class="btn btn-secondary" data-dsh="${k}" data-t="days"><i class="ll">Расписание</i><i class="sl">План</i></button>${ix0 > 0 ? `<button class="btn btn-secondary btn-icon" data-seq="${ix0 - 1}" aria-label="Назад"${last ? ' style="flex:0 0 80px;border-radius:999px"' : ''}>${svgI('cl')}</button>` : ''}${last ? '' : `<button class="btn btn-secondary btn-icon" data-seq="${ix0 + 1}" aria-label="Дальше"${ix0 === 0 ? ' style="flex:0 0 80px;border-radius:999px"' : ''}>${svgI('cr')}</button>`}</div></article>`;
+  const isEuroLast = (!S.TRIP || S.TRIP.id === 'eurotour') && k === '8.02';
+  const isSingleFirst = inline && ix0 === 0;
+  const isSingleLast = inline && last;
+  const ov = S.TRIP && S.TRIP.overview;
+  const subTail = isEuroLast
+    ? 'вылет из Будапешта (BUD)'
+    : isSingleLast && ov && ov.outSub
+      ? 'вылет · ' + escH(ov.outSub)
+      : isSingleFirst && ov && ov.inSub
+        ? 'прилёт · ' + escH(ov.inSub)
+        : 'ночь: ' + shortN(b.n);
+
+  const elvBlock = inline ? (D.ELEV && D.ELEV[k] ? elvHtml(k, p.walk === 1) : '') : elvHtml(k, p.walk === 1);
+  const headRight = inline
+    ? `<div class="nts"><strong>${dayNum || ix0 + 1}</strong>день</div>`
+    : `<button class="x" data-xday aria-label="К базе">${svgI('x', '')}</button>`;
+  const navBtns = inline
+    ? ''
+    : `${ix0 > 0 ? `<button class="btn btn-secondary btn-icon" data-seq="${ix0 - 1}" aria-label="Назад"${last ? ' style="flex:0 0 80px;border-radius:999px"' : ''}>${svgI('cl')}</button>` : ''}${last ? '' : `<button class="btn btn-secondary btn-icon" data-seq="${ix0 + 1}" aria-label="Дальше"${ix0 === 0 ? ' style="flex:0 0 80px;border-radius:999px"' : ''}>${svgI('cr')}</button>`}`;
+
+  return `<article class="card2" data-ctry="${ctB(p.b)}"${inline ? ` data-daycard="${k}"` : ''}><div class="chd"><div class="num numc" style="--cc:var(--c-${ctB(p.b)})">${dd}</div><div><div class="nm one">${d.t}</div><div class="sub one">${d.wd}, ${dd} <i class="mf">${monFull(k)}</i><i class="ms">${monShort(k)}</i> · ${subTail}</div></div>${headRight}</div>
+<div class="row dr2"><div>${svgI(drvIco)}<span>${drv}</span></div><div data-wxday="${k}">${dayWxHtml(k, p, b)}</div></div>${k === TD0 && nowLine(k) ? `<div class="nowl" data-k="${k}">${nowLine(k)}</div>` : ''}${elvBlock}
+<div class="acts"><button class="btn btn-primary" data-dsh="${k}" data-t="pl">Места <span>${cnt}</span></button><button class="btn btn-secondary" data-dsh="${k}" data-t="days"><i class="ll">Расписание</i><i class="sl">План</i></button>${navBtns}</div></article>`;
 }
 
 function toB(i) {
@@ -241,21 +304,45 @@ export function legCard(i) {
 <div class="acts">${b.en.length ? `<button class="btn btn-primary" data-sh="${i}" data-t="pl" data-leg="1">Места по пути <span>${b.en.length}</span></button>` : `<span style="flex:1;align-self:center;font-size:12px;color:var(--color-neutral-500)">Прямой переезд</span>`}${toB(i)}</div></article>`;
 }
 
-export function selectDay(k, anim = true) {
+function singleBaseOverviewBounds() {
+  const b0 = D.B[0];
+  if (!b0) return L.latLngBounds(D.routeAll);
+  const nonPln = b0.all.filter(s => s[3] !== 'pln').map(s => [s[1], s[2]]);
+  const lls = [
+    b0.ll,
+    ...(nonPln.length ? nonPln : b0.all.map(s => [s[1], s[2]])),
+    ...(D.LIFT || []).flatMap(l => l.c),
+    ...(D.WALK || []).flatMap(w => w.c)
+  ].filter(Boolean);
+  return L.latLngBounds(lls.length ? lls : D.routeAll.length ? D.routeAll : [b0.ll]);
+}
+
+export function selectDay(k, anim = true, { skipScroll = false } = {}) {
   if (!D.DAYPLAN[k]) return;
   S.lastDay = k;
   S.FLY_ANIM = anim;
   S.DAY = k;
   S.LEGM = null;
-  S.cur = D.DAYPLAN[k].b + 1;
+  S.LEG = false;
+  const single = isSingleBase();
+  const cardIdx = single ? D.DKEYS.indexOf(k) + 1 : D.DAYPLAN[k].b + 1;
+  S.cur = cardIdx;
   setCtry(ctB(D.DAYPLAN[k].b));
   hidePop();
   closeSheet();
-  document.querySelectorAll('.sg').forEach((e, j) => e.classList.toggle('on', j === S.cur - 1));
+  if (single) {
+    document.querySelectorAll('.sg').forEach(e => e.classList.toggle('on', e.dataset.d === k));
+  } else {
+    document.querySelectorAll('.sg').forEach((e, j) => e.classList.toggle('on', j === S.cur - 1));
+  }
   markStrip();
   const cards = $('#cards');
-  cards.innerHTML = dayCard(k);
-  cards.scrollLeft = 0;
+  if (single) {
+    [...cards.children].forEach((c, j) => c.classList.toggle('cur', !!S.CARD[j] && S.CARD[j].d === k));
+  } else {
+    cards.innerHTML = dayCard(k);
+    cards.scrollLeft = 0;
+  }
   renderDay(anim);
   const st = stopsOf(k);
   const r = D.DAYR[k];
@@ -270,13 +357,19 @@ export function selectDay(k, anim = true) {
     ...xf.map(x => x.ll)
   ];
   fly(L.latLngBounds(lls), 15, anim);
+  if (single && !skipScroll) toCard(cardIdx, anim);
 }
 
-export function exitDay(i) {
+export function exitDay(i = 0, anim = true) {
   S.DAY = null;
   S.lastDay = null;
   markStrip();
   const cards = $('#cards');
+  if (isSingleBase()) {
+    focus(0, anim, false);
+    toCard(0, anim);
+    return;
+  }
   cards.innerHTML = S.ch;
   paintWx();
   updOff();
@@ -285,7 +378,7 @@ export function exitDay(i) {
 }
 
 export function openLeg(i, anim = true, fromDay = true) {
-  if (!legB(i) || i < 1) return;
+  if (isSingleBase() || !legB(i) || i < 1) return;
   S.DAY = null;
   S.lastDay = null;
   markStrip();
@@ -323,17 +416,32 @@ export function exitLeg(c) {
 }
 
 export function focus(i, anim = true, leg = false) {
+  if (isSingleBase() && i > 0) {
+    const x = S.CARD[CI(i)];
+    if (x && x.d) {
+      selectDay(x.d, anim);
+      return;
+    }
+  }
   S.FLY_ANIM = anim;
   S.cur = i;
   S.LEG = !!leg && i > 1;
-  setCtry(i > 0 ? ctB(i - 1) : 'fr');
+  if (isSingleBase()) {
+    S.DAY = null;
+    markStrip();
+  }
+  setCtry(i > 0 ? ctB(Math.min(i - 1, Math.max(0, D.B.length - 1))) : (S.TRIP && S.TRIP.cc) || ctB(0) || 'fr');
   hidePop();
   document.querySelectorAll('.sg').forEach((e, j) => e.classList.toggle('on', i === 0 || j === i - 1));
   const cards = $('#cards');
   [...cards.children].forEach((c, j) =>
-    c.classList.toggle('cur', !S.DAY && !S.LEGM && !!S.CARD[j] && S.CARD[j].c === i)
+    c.classList.toggle('cur', (!S.DAY || isSingleBase()) && !S.LEGM && !!S.CARD[j] && S.CARD[j].c === i)
   );
   render(anim);
+  if (isSingleBase()) {
+    fly(singleBaseOverviewBounds(), 14, anim);
+    return;
+  }
   const bb = D.B[i - 1];
   const lls =
     i === 0
@@ -352,23 +460,55 @@ export function toCard(c, sm) {
   if (!cards) return;
   const el = typeof c === 'number' ? cards.children[CI(c)] : c;
   if (!el) return;
+  cancelAnimationFrame(_toCardRaf);
+  _toCardRaf = 0;
   clearTimeout(_scrollDebounce);
-  _progScrollUntil = Date.now() + (sm ? 550 : 220);
-  const b = sm ? 'smooth' : 'auto';
+  clearTimeout(_snapRestoreTimer);
+  _snapRestoreTimer = null;
+  const useSmooth = !!sm && !RM();
+  _progScrollUntil = Date.now() + (useSmooth ? 850 : 250);
   if (WIDE()) {
-    cards.scrollTo({
-      top: Math.max(0, cards.scrollTop + el.getBoundingClientRect().top - $('#top').getBoundingClientRect().bottom - 10),
-      behavior: b
-    });
-  } else {
-    cards.scrollTo({
-      left: el.offsetLeft - (cards.clientWidth - el.offsetWidth) / 2,
-      behavior: b
-    });
+    const padTop = parseFloat(getComputedStyle(cards).paddingTop) || 32;
+    const targetTop = el === cards.firstElementChild ? 0 : Math.max(0, Math.round(el.offsetTop - padTop));
+    cards.scrollTo({ top: targetTop, behavior: useSmooth ? 'smooth' : 'auto' });
+    return;
   }
+  const runMobileScroll = () => {
+    _toCardRaf = 0;
+    if (!el.isConnected) return;
+    const targetLeft = Math.max(0, Math.round(el.offsetLeft - (cards.clientWidth - el.offsetWidth) / 2));
+    cards.style.scrollSnapType = 'none';
+    if (!useSmooth) {
+      cards.scrollLeft = targetLeft;
+      _snapRestoreTimer = setTimeout(() => {
+        _snapRestoreTimer = null;
+        cards.style.scrollSnapType = '';
+      }, 60);
+      return;
+    }
+    cards.scrollTo({ left: targetLeft, behavior: 'smooth' });
+    _snapRestoreTimer = setTimeout(() => {
+      _snapRestoreTimer = null;
+      cards.style.scrollSnapType = '';
+    }, 540);
+  };
+  _toCardRaf = requestAnimationFrame(runMobileScroll);
 }
 
 export function goCard(i, leg = false) {
+  if (isSingleBase()) {
+    if (i === 0) {
+      exitDay(0, true);
+      return;
+    }
+    const x = S.CARD[CI(i)];
+    if (x && x.d) {
+      selectDay(x.d, true);
+      return;
+    }
+    exitDay(0, true);
+    return;
+  }
   leg = !!leg && i > 1;
   if (leg) {
     openLeg(i - 1);
@@ -382,8 +522,8 @@ export function goCard(i, leg = false) {
     exitLeg(i);
     return;
   }
-  toCard(i, true);
   if (i !== S.cur || S.LEG) focus(i, true, false);
+  toCard(i, true);
 }
 
 export function seqPos() {
@@ -401,32 +541,76 @@ export function stepSeq(d) {
   return S.DAY ? goSeq(seqPos() + d) : false;
 }
 
-function buildOverviewCards() {
+export function buildOverviewCards() {
+  const single = isSingleBase();
   S.SEQ = D.DKEYS.map(k => ({ d: k }));
-  S.CARD = [{ c: 0, l: false }];
-  D.B.forEach((_, i) => S.CARD.push({ c: i + 1, l: false }));
+  S.CARD = [{ c: 0, l: false, d: null }];
+  if (single) {
+    D.DKEYS.forEach((k, idx) => S.CARD.push({ c: idx + 1, l: false, d: k }));
+  } else {
+    D.B.forEach((_, i) => S.CARD.push({ c: i + 1, l: false, d: null }));
+  }
 
-  let ch = `<article class="card2 ov" data-ctry="fr"><div class="chd"><div class="num">${svgI('pln', '')}</div><div><div class="nm">Eurotour</div><div class="sub cleg"><span><i style="background:var(--c-fr)"></i>FR</span><span><i style="background:var(--c-de)"></i>DE</span><span><i style="background:var(--c-ch)"></i>CH</span><span><i style="background:var(--c-li)"></i>LI</span><span><i style="background:var(--c-at)"></i>AT</span><span><i style="background:var(--c-it)"></i>IT</span><span><i style="background:var(--c-hu)"></i>HU</span></div><div class="wxl">${svgI('car')}<span><b>≈${D.TOT_KM_S} км</b><small>9 баз · авто 12 сут. + 3 поезда</small></span></div></div><div class="nts"><strong>19</strong>ночей</div></div>
-<div class="flt"><div><b>Прилёт <small>· ср 20.01</small></b><small>Париж CDG / ORY · до 12:00</small></div><div><b>Вылет <small>· пн 8.02</small></b><small>Будапешт BUD · до 16–17 ч (20д)</small></div></div>
+  const trip = S.TRIP || {};
+  const ov = trip.overview || {
+    title: 'Eurotour',
+    countries: ['fr', 'de', 'ch', 'li', 'at', 'it', 'hu'],
+    statsSub: '8 баз · авто 11 сут. + 3 поезда',
+    nights: 19,
+    inTitle: 'Прилёт',
+    inDate: 'ср 20.01',
+    inSub: 'Париж CDG T1 · TK 1825 14:30',
+    outTitle: 'Вылет',
+    outDate: 'пн 8.02',
+    outSub: 'Будапешт BUD · 20-й день визы'
+  };
+  const tripCc = trip.cc || ctB(0) || 'fr';
+  const countries = Array.isArray(ov.countries) && ov.countries.length ? ov.countries : [tripCc];
+  const clegHtml = countries
+    .map(c => `<span><i style="background:var(--c-${c})"></i>${c.toUpperCase()}</span>`)
+    .join('');
+  const statsMain = ov.statsMain || `≈${D.TOT_KM_S} км`;
+  const statsIco = single ? 'wlk' : 'car';
+  const nightsNum = Number(ov.nights) || 0;
+  const b0 = D.B[0];
+  const ovBottomBar = single
+    ? b0
+      ? `<button class="lgb" data-sh="0" data-t="home">${svgI('bed')}<span>${escH((b0.h && b0.h.n) || shortN(b0.n))}</span><em>Жильё · ${b0.ni} ${nw(b0.ni)}</em>${svgI('cr')}</button>`
+      : ''
+    : b0
+      ? `<a class="lgb" href="${goU(b0)}" target="_blank" rel="noopener">${svgI('trn')}<span>Париж (RER B + M11)</span><em>${b0.leg.t} · ${b0.leg.k}</em>${svgI('cr')}</a>`
+      : '';
+
+  let ch = `<article class="card2 ov" data-ctry="${tripCc}"><div class="chd"><div class="num">${svgI('pln', '')}</div><div><div class="nm">${escH(ov.title)}</div><div class="sub cleg">${clegHtml}</div><div class="wxl">${svgI(statsIco)}<span><b>${escH(statsMain)}</b><small>${escH(ov.statsSub || '')}</small></span></div></div><div class="nts"><strong>${escH(ov.nights)}</strong>${nw(nightsNum)}</div></div>
+<div class="flt"><div><b>${escH(ov.inTitle)} <small>· ${escH(ov.inDate)}</small></b><small>${escH(ov.inSub)}</small></div><div><b>${escH(ov.outTitle)} <small>· ${escH(ov.outDate)}</small></b><small>${escH(ov.outSub)}</small></div></div>
 <div class="acts"><button class="btn btn-primary" data-guide="chk">Чеклист и справочник</button><button class="btn btn-secondary" data-guide="bk">Брони</button></div>
 <button class="offl" id="offb">${svgI('dl')}<span>Сохранить карту для офлайна</span><em></em></button>
-<a class="lgb" href="${goU(D.B[0])}" target="_blank" rel="noopener">${svgI('trn')}<span>Париж (RER B / M14)</span><em>${D.B[0].leg.t} · ${D.B[0].leg.k}</em>${svgI('cr')}</a></article>`;
+${ovBottomBar}</article>`;
 
-  D.B.forEach((b, i) => {
-    const nx = legB(i + 1);
-    const nxIco = nx.leg.bus ? 'bus' : nx.leg.trn ? 'trn' : 'car';
-    ch += `<article class="card2" data-ctry="${ctB(i)}"><div class="chd"><div class="num numc" style="--cc:var(--c-${ctB(i)})">${i + 1}</div><div><div class="nm">${b.n}</div><div class="sub">${b.c} · ${b.dt}</div><div class="wxl">${svgI('thr')}<span id="wx${i}"><b>${b.w}</b><small>${b.wn}</small></span></div></div><div class="nts"><strong>${b.ni}</strong>${nw(b.ni)}</div></div>
+  if (single) {
+    D.DKEYS.forEach((k, idx) => {
+      ch += dayCard(k, { inline: true, dayNum: idx + 1 });
+    });
+  } else {
+    D.B.forEach((b, i) => {
+      const nx = legB(i + 1);
+      const nxIco = nx.leg.bus ? 'bus' : nx.leg.trn ? 'trn' : 'car';
+      ch += `<article class="card2" data-ctry="${ctB(i)}"><div class="chd"><div class="num numc" style="--cc:var(--c-${ctB(i)})">${i + 1}</div><div><div class="nm">${b.n}</div><div class="sub">${b.c} · ${b.dt}</div><div class="wxl">${svgI('thr')}<span id="wx${i}"><b>${b.w}</b><small>${b.wn}</small></span></div></div><div class="nts"><strong>${b.ni}</strong>${nw(b.ni)}</div></div>
 <div class="dts">${b.days.map(d => `<button class="dtc${d.d === TD0 ? ' now' : ''}" data-day="${d.d}" aria-label="${d.d} · ${d.t} — на карте">${d.d.split('.')[0]}<small>${d.wd}</small></button>`).join('')}</div>
 <div class="acts"><button class="btn btn-primary" data-sh="${i}" data-t="pl">Места <span>${new Set(b.all.filter(s => ownB(s, i)).map(s => s[0])).size}</span></button><button class="btn btn-secondary" data-sh="${i}" data-t="days"><i class="ll">Расписание</i><i class="sl">План</i></button><button class="btn btn-secondary btn-icon" data-sh="${i}" data-t="home" aria-label="Жильё">${svgI('bed')}</button></div><button class="lgb" data-lg="${i + 1}">${svgI(nxIco)}<span>${shortN(nx.n)}</span><em>${nx.leg.t} · ${nx.leg.k}</em>${svgI('cr')}</button></article>`;
-  });
+    });
+  }
 
   S.ch = ch;
   const cards = $('#cards');
   if (cards) {
     cards.innerHTML = ch;
-    animateCards(0, 120);
+    resetCardsScroll();
+    animateCards(0, 80);
   }
 }
+
+let _cardsInited = false;
 
 export function initCards() {
   buildOverviewCards();
@@ -440,11 +624,24 @@ export function initCards() {
   S.actions.toCard = toCard;
   S.actions.refreshDayCard = () => {
     const cards = $('#cards');
-    if (S.DAY && cards) {
+    if (!cards) return;
+    if (isSingleBase()) {
+      cards.querySelectorAll('[data-wxday]').forEach(el => {
+        const k = el.dataset.wxday;
+        const p = D.DAYPLAN[k];
+        const b = p && D.B[p.b];
+        if (p && b) el.innerHTML = dayWxHtml(k, p, b);
+      });
+      return;
+    }
+    if (S.DAY) {
       cards.innerHTML = dayCard(S.DAY);
       layout();
     }
   };
+
+  if (_cardsInited) return;
+  _cardsInited = true;
 
   const cards = $('#cards');
   if (!cards) return;
@@ -452,10 +649,10 @@ export function initCards() {
   cards.addEventListener(
     'scroll',
     () => {
-      if (S.DAY || S.LEGM || WIDE() || Date.now() < _progScrollUntil) return;
+      if ((!isSingleBase() && (S.DAY || S.LEGM)) || WIDE() || Date.now() < _progScrollUntil) return;
       clearTimeout(_scrollDebounce);
       _scrollDebounce = setTimeout(() => {
-        if (S.DAY || S.LEGM || WIDE() || Date.now() < _progScrollUntil) return;
+        if ((!isSingleBase() && (S.DAY || S.LEGM)) || WIDE() || Date.now() < _progScrollUntil) return;
         const mid = cards.scrollLeft + cards.clientWidth / 2;
         let best = 0;
         let bd = 1e9;
@@ -467,7 +664,16 @@ export function initCards() {
           }
         });
         const x = S.CARD[best];
-        if (x && (x.c !== S.cur || x.l !== S.LEG)) focus(x.c, true, x.l);
+        if (!x) return;
+        if (isSingleBase()) {
+          if (x.d) {
+            if (S.DAY !== x.d) selectDay(x.d, true, { skipScroll: true });
+          } else if (S.DAY !== null || S.cur !== 0) {
+            focus(0, true, false);
+          }
+        } else if (x.c !== S.cur || x.l !== S.LEG) {
+          focus(x.c, true, x.l);
+        }
       }, 90);
     },
     { passive: true }
@@ -478,11 +684,19 @@ export function initCards() {
       offToggle();
       return;
     }
-    if (WIDE() && !S.DAY && !S.LEGM) {
+    if (WIDE() && (isSingleBase() || (!S.DAY && !S.LEGM))) {
       const a = e.target.closest('.card2');
       const x = a && S.CARD[[...cards.children].indexOf(a)];
-      if (x && x.c !== S.cur && !e.target.closest('[data-go],[data-lg],[data-day],[data-sh],[data-guide],a')) {
-        focus(x.c, true, false);
+      if (x && !e.target.closest('[data-go],[data-lg],[data-day],[data-dsh],[data-sh],[data-guide],a')) {
+        if (isSingleBase()) {
+          if (x.d) {
+            if (S.DAY !== x.d) selectDay(x.d, true);
+          } else if (S.DAY !== null || S.cur !== 0) {
+            exitDay(0, true);
+          }
+        } else if (x.c !== S.cur) {
+          focus(x.c, true, false);
+        }
       }
     }
     const g = e.target.closest('[data-go]');
@@ -497,7 +711,7 @@ export function initCards() {
       return;
     }
     if (e.target.closest('[data-xday]')) {
-      exitDay(D.DAYPLAN[S.DAY].b + 1);
+      exitDay(isSingleBase() ? 0 : D.DAYPLAN[S.DAY].b + 1);
       return;
     }
     const sq = e.target.closest('[data-seq]');
@@ -543,6 +757,11 @@ export function initCards() {
   cards.addEventListener(
     'touchstart',
     e => {
+      if (_snapRestoreTimer) {
+        clearTimeout(_snapRestoreTimer);
+        _snapRestoreTimer = null;
+        cards.style.scrollSnapType = '';
+      }
       x0 = e.touches[0].clientX;
       y0 = e.touches[0].clientY;
     },
@@ -551,7 +770,7 @@ export function initCards() {
   cards.addEventListener(
     'touchend',
     e => {
-      if (!S.DAY) return;
+      if (!S.DAY || isSingleBase()) return;
       const dx = e.changedTouches[0].clientX - x0;
       const dy = e.changedTouches[0].clientY - y0;
       if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy) * 1.3) return;
@@ -569,6 +788,14 @@ export function initCards() {
   );
 
   wSwipe(cards, d => {
+    if (isSingleBase()) {
+      if (!WIDE()) {
+        const curIdx = S.DAY ? S.CARD.findIndex(x => x.d === S.DAY) : 0;
+        const j = Math.max(0, Math.min(S.CARD.length - 1, curIdx + d));
+        if (j !== curIdx) goCard(S.CARD[j].c);
+      }
+      return;
+    }
     if (S.DAY) {
       if (stepSeq(d) && cards.firstElementChild) {
         cards.firstElementChild.animate(

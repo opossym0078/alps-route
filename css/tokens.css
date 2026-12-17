@@ -1,4 +1,4 @@
-/* ═══ Eurotour Design Tokens, Fonts & 7-Country Palettes ═══ */
+/* ═══ Eurotour Design Tokens, Fonts & Country Palettes ═══ */
 
 @font-face {
   font-family: 'Onest';
@@ -85,7 +85,7 @@
   --lg-chip-rim: inset 0 1px 0 rgba(255, 255, 255, .9), inset 0 0 0 1px rgba(255, 255, 255, .5);
   --lg-ico: rgba(46, 32, 26, .06);
 
-  /* 7-Country route palette (light) */
+  /* Country route palette (light) */
   --c-fr: #2663a8;
   --c-de: #1f6f8b;
   --c-ch: #c0393b;
@@ -93,6 +93,7 @@
   --c-at: #1c7c63;
   --c-it: #cc562e;
   --c-hu: #b57614;
+  --c-tr: #0e7490;
 
   /* Default accent (France · Parisian cobalt) */
   --color-accent: #2663a8;
@@ -151,7 +152,7 @@ html[data-theme=dark] {
   --lg-chip-rim: inset 0 1px 0 rgba(255, 255, 255, .12), inset 0 0 0 1px rgba(255, 255, 255, .05);
   --lg-ico: rgba(255, 255, 255, .08);
 
-  /* 7-Country route palette (dark) */
+  /* Country route palette (dark) */
   --c-fr: #63a4ed;
   --c-de: #5ab6d6;
   --c-ch: #ed7274;
@@ -159,6 +160,7 @@ html[data-theme=dark] {
   --c-at: #48c2a0;
   --c-it: #ed835e;
   --c-hu: #edb54c;
+  --c-tr: #38bdf8;
 }
 
 /* ═══ 7 Country Themes (FR · CH · LI · AT · IT · DE · HU) ═══ */
@@ -266,6 +268,21 @@ html[data-theme=dark][data-ctry=hu], html[data-theme=dark] [data-ctry=hu] {
   --route: #edb54c; --route-d: #f5cd7c; --elv-f: rgba(237, 181, 76, .18);
   --lg-tint: rgba(237, 181, 76, .16); --lg-btn: rgba(237, 181, 76, .14);
   --btn-g1: #e4ac40; --btn-g2: #b8801c; --btn-sh: rgba(237, 181, 76, .25); --card-glow: rgba(237, 181, 76, .16); --btn-txt-dark: #f5cd7c;
+}
+
+/* Турция · Стамбул (босфорский изник) */
+html[data-ctry=tr], [data-ctry=tr] {
+  --color-accent: #0e7490; --color-accent-100: #dff4f8; --color-accent-200: #bce7f0; --color-accent-300: #85d1e2; --color-accent-400: #3eb2cc;
+  --color-accent-500: #0e7490; --color-accent-600: #0b5e75; --color-accent-700: #094c5f; --color-accent-800: #073b4a; --color-accent-900: #052b36;
+  --route: #0e7490; --route-d: #0a586e; --elv-f: rgba(14, 116, 144, .15);
+  --lg-tint: rgba(14, 116, 144, .11); --lg-btn: rgba(14, 116, 144, .12);
+  --btn-g1: #1a91b0; --btn-g2: #0a5b73; --btn-sh: rgba(14, 116, 144, .30); --card-glow: rgba(14, 116, 144, .22);
+}
+html[data-theme=dark][data-ctry=tr], html[data-theme=dark] [data-ctry=tr] {
+  --color-accent: #38bdf8; --color-accent-500: #1aa3df; --color-accent-600: #38bdf8; --color-accent-700: #7dd3fc; --color-accent-800: #bae6fd; --color-accent-900: #e0f2fe;
+  --route: #38bdf8; --route-d: #7dd3fc; --elv-f: rgba(56, 189, 248, .18);
+  --lg-tint: rgba(56, 189, 248, .16); --lg-btn: rgba(56, 189, 248, .14);
+  --btn-g1: #2db2eb; --btn-g2: #0e7fb2; --btn-sh: rgba(56, 189, 248, .25); --card-glow: rgba(56, 189, 248, .16); --btn-txt-dark: #7dd3fc;
 }
 
 /* ═══ Base Reset & Typography ═══ */

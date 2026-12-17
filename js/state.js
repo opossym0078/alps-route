@@ -7,7 +7,7 @@ export const DARK = () => document.documentElement.dataset.theme === 'dark';
 export const CAS = () => (DARK() ? '#1c1917' : '#fff');
 export const CV = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 
-const _CTRY_KEYS = ['fr', 'de', 'ch', 'li', 'at', 'it', 'hu'];
+const _CTRY_KEYS = ['fr', 'de', 'ch', 'li', 'at', 'it', 'hu', 'tr'];
 let _ccCache = null;
 let _ccDark = null;
 addEventListener('themechange', () => {
@@ -51,7 +51,8 @@ export const escAttr = escH;
 
 export const iso = d => {
   const [dd, mm] = d.split('.');
-  return `2027-${mm.padStart(2, '0')}-${dd.padStart(2, '0')}`;
+  const yr = (S.TRIP && S.TRIP.startIso && S.TRIP.startIso.slice(0, 4)) || '2027';
+  return `${yr}-${mm.padStart(2, '0')}-${dd.padStart(2, '0')}`;
 };
 
 export const dtf = t => {
@@ -60,19 +61,101 @@ export const dtf = t => {
   return p(d.getDate()) + '.' + p(d.getMonth() + 1) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
 };
 
-export const TD0 = (() => {
-  const q = new URLSearchParams(location.search).get('today');
-  const n = q ? new Date(q + 'T12:00') : new Date();
-  if (n.getFullYear() !== 2027) return null;
-  if (n.getMonth() === 0 && n.getDate() >= 20) return n.getDate() + '.01';
-  if (n.getMonth() === 1 && n.getDate() <= 8) return n.getDate() + '.02';
-  return null;
-})();
+const _QS = new URLSearchParams(location.search);
+const _Q_TODAY = _QS.get('today');
+export const QN = _QS.get('now');
+export const Q_TRIP = _QS.get('trip');
+const _HAS_TODAY_Q = !!_Q_TODAY;
 
-export const TODAY = TD0;
+function formatTzOffset(off) {
+  const n = Number.isFinite(off) ? off : 1;
+  const sign = n < 0 ? '-' : '+';
+  const abs = Math.abs(n);
+  const hh = String(Math.floor(abs)).padStart(2, '0');
+  const mm = String(Math.round((abs - Math.floor(abs)) * 60)).padStart(2, '0');
+  return `${sign}${hh}:${mm}`;
+}
 
-export const QN = new URLSearchParams(location.search).get('now');
-const _HAS_TODAY_Q = !!new URLSearchParams(location.search).get('today');
+export function getNowMs(trips = S.TRIPS) {
+  if (_Q_TODAY && /^\d{4}-\d{2}-\d{2}$/.test(_Q_TODAY)) {
+    let hh = '12';
+    let mm = '00';
+    if (QN) {
+      const m = /^(\d{1,2}):(\d\d)$/.exec(QN);
+      if (m) {
+        hh = m[1].padStart(2, '0');
+        mm = m[2];
+      }
+    }
+    let tzOff = 1;
+    if (Array.isArray(trips) && trips.length) {
+      const match = trips.find(t => {
+        if (!t || !t.startIso || !t.endIso) return false;
+        const sDate = t.startIso.slice(0, 10);
+        const eDate = t.endIso.slice(0, 10);
+        return _Q_TODAY >= sDate && _Q_TODAY <= eDate;
+      });
+      if (match && Number.isFinite(match.tzOffset)) {
+        tzOff = match.tzOffset;
+      } else if (S.TRIP && Number.isFinite(S.TRIP.tzOffset)) {
+        tzOff = S.TRIP.tzOffset;
+      }
+    }
+    const ms = Date.parse(`${_Q_TODAY}T${hh}:${mm}:00${formatTzOffset(tzOff)}`);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return Date.now();
+}
+
+export function getTodayForTrip(trip, trips = S.TRIPS) {
+  if (!trip || !trip.startIso || !trip.endIso) return null;
+  const startMs = Date.parse(trip.startIso);
+  const endMs = Date.parse(trip.endIso);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
+  const nowMs = getNowMs(trips);
+  if (nowMs < startMs || nowMs >= endMs) return null;
+  const off = Number.isFinite(trip.tzOffset) ? trip.tzOffset : 1;
+  const d = new Date(nowMs + off * 36e5);
+  return `${d.getUTCDate()}.${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+export function resolveAutoTrip(trips = S.TRIPS) {
+  const list = Array.isArray(trips) ? trips : [];
+  if (!list.length) return { trip: null, activeTrip: null, activeDayKey: null, forced: false };
+  let activeTrip = null;
+  let activeDayKey = null;
+  for (const t of list) {
+    const dk = getTodayForTrip(t, list);
+    if (dk) {
+      activeTrip = t;
+      activeDayKey = dk;
+      break;
+    }
+  }
+  if (Q_TRIP) {
+    const forcedTrip = list.find(t => t.id === Q_TRIP);
+    if (forcedTrip) {
+      return { trip: forcedTrip, activeTrip, activeDayKey, forced: true };
+    }
+  }
+  if (activeTrip) {
+    return { trip: activeTrip, activeTrip, activeDayKey, forced: false };
+  }
+  const savedId = lsGet('eurotour_last_trip');
+  const savedTrip = savedId ? list.find(t => t.id === savedId) : null;
+  return { trip: savedTrip || list[0], activeTrip: null, activeDayKey: null, forced: false };
+}
+
+export let TD0 = null;
+export let TODAY = null;
+
+export function setActiveTripState(trip, trips = S.TRIPS) {
+  S.TRIP = trip || null;
+  const dk = trip ? getTodayForTrip(trip, trips) : null;
+  TD0 = dk;
+  TODAY = dk;
+  return dk;
+}
 
 export const NOWM = () => {
   if (QN) {
@@ -80,6 +163,11 @@ export const NOWM = () => {
     if (m) return +m[1] * 60 + +m[2];
   }
   if (_HAS_TODAY_Q) return 12 * 60;
+  const off = S.TRIP && Number.isFinite(S.TRIP.tzOffset) ? S.TRIP.tzOffset : null;
+  if (off != null) {
+    const d = new Date(Date.now() + off * 36e5);
+    return d.getUTCHours() * 60 + d.getUTCMinutes();
+  }
   const d = new Date();
   return d.getHours() * 60 + d.getMinutes();
 };
@@ -166,6 +254,10 @@ export function setCtry(c) {
 }
 
 export const S = {
+  TRIPS: [],
+  TRIP: null,
+  ACTIVE_TODAY_TRIP: null,
+  ACTIVE_TODAY_KEY: null,
   map: null,
   rdStatic: null,
   lyrRoute: null,

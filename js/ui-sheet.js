@@ -20,6 +20,8 @@ import { svgI, WAI } from './icons.js';
 import { sunset } from './geo.js';
 import {
   D,
+  isSingleBase,
+  getTripSeq,
   ensurePlacesExtra,
   ensureGuide,
   ensureViewpoints,
@@ -56,6 +58,13 @@ let _PIDX = null;
 const _PIDX_BY_BASE = new Map();
 let _sheetSeq = 0;
 let _sheetPopTimer = null;
+
+export function resetSheetCache() {
+  _PIDX = null;
+  _PIDX_BY_BASE.clear();
+  ++_sheetSeq;
+  closeSheet();
+}
 
 export function wSwipe(el, fn) {
   if (!el) return;
@@ -115,19 +124,26 @@ export function nowLine(k) {
   return `<b>Сейчас</b>${clnR(r[i][1])}${nx ? ` <span>· далее ${nx[0]} ${clnR(nx[1])}</span>` : ''}`;
 }
 
+function chkKeys() {
+  const t = S.TRIP;
+  return [(t && t.chkKey) || 'eurotour_chk_v3', t ? t.chkFallback : 'alps_chk_v3'];
+}
+
 function chkState() {
+  const [key, fb] = chkKeys();
   try {
-    return JSON.parse(lsGet('eurotour_chk_v3', 'alps_chk_v3') || '{}');
+    return JSON.parse(lsGet(key, fb) || '{}');
   } catch (e) {
     return {};
   }
 }
 
 function setChk(id, v) {
+  const [key] = chkKeys();
   const s = chkState();
   if (v) s[id] = 1;
   else delete s[id];
-  lsSet('eurotour_chk_v3', JSON.stringify(s));
+  lsSet(key, JSON.stringify(s));
 }
 
 function setSheetTabs(mode) {
@@ -158,7 +174,7 @@ export const lnk = s =>
     )
     .replace(/[\w.-]+@[\w.-]+\.[a-z]{2,}/gi, m => `<a href="mailto:${m}">${m}</a>`)
     .replace(
-      /\b((?:https?:\/\/)?(?:[a-z0-9-]+\.)+(?:fr|de|ch|at|it|hu|li|com|eu|org|net|info|swiss|wien|tirol|coffee)(?:\/[\w./-]+)?)\b/gi,
+      /\b((?:https?:\/\/)?(?:[a-z0-9-]+\.)+(?:com\.tr|gov\.tr|org\.tr|net\.tr|fr|de|ch|at|it|hu|li|tr|ist|istanbul|az|ru|com|eu|org|net|info|swiss|wien|tirol|coffee)(?:\/[\w./-]+)?)\b/gi,
       (m, u, off, str) => {
         const prev = str[off - 1];
         if (prev === '@' || prev === '"' || prev === "'" || prev === '/') return m;
@@ -231,14 +247,16 @@ function chipify(tx, bi) {
 }
 
 // Word-bounded transit regex (prevents false matches like Reiserer/Acherer -> RER)
-const RAIL_RE = /\b(?:TGV|SBB|BOB|WAB|Railjet|RJX|WESTbahn|RER|S-Bahn|S3|S6|U1|M1|M3|M4|M14|Express)\b|ÖBB|поезд|метро/i;
-const BUS_RE = /\b(?:100E|Bus)\b|автобус/i;
+const RAIL_RE = /\b(?:TGV|SBB|BOB|WAB|Railjet|RJX|WESTbahn|RER|S-Bahn|S3|S6|U1|U2|U4|M1|M2|M3|M4|M5|M6|M8|M11|M12|M13|M14|T1|T3|T5|F1|F2|Marmaray|Tünel|Express)\b|ÖBB|поезд|метро|трамвай|фуникулёр/i;
+const BUS_RE = /\b(?:100E|Bus|Havaist)\b|автобус/i;
+const BOAT_RE = /паром|Şehir Hatları|\b(?:BUDO|IDO|ferry)\b/i;
 
 function sRow(r, bi, isNow) {
   let tx = r[1];
   let tag = '';
-  const isRail = r[2] && RAIL_RE.test(tx);
-  const isBus = r[2] && !isRail && BUS_RE.test(tx);
+  const isBoat = r[2] && BOAT_RE.test(tx);
+  const isRail = r[2] && !isBoat && RAIL_RE.test(tx);
+  const isBus = r[2] && !isBoat && !isRail && BUS_RE.test(tx);
   if (r[2]) {
     const m = tx.match(
       /\s*·\s*((?:[≈~]?[\d.,–]+\s*(?:ч|мин)[^·]*·\s*)?[≈~]?[\d.,–]+\s*км|[≈~]?[\d.,–]+\s*(?:ч|мин)[^·]*)$/
@@ -248,7 +266,7 @@ function sRow(r, bi, isNow) {
       tx = tx.slice(0, m.index);
     }
   }
-  const modeIco = isBus ? 'bus' : isRail ? 'trn' : 'car';
+  const modeIco = isBoat ? 'boat' : isBus ? 'bus' : isRail ? 'trn' : 'car';
   return `<div class="sr${r[2] ? ' dr' : ''}${isNow ? ' nw' : ''}"><b>${r[0]}</b><span>${r[2] ? `<i class="cr">${svgI(modeIco, '')}</i>` : ''}${chipify(tx, bi)}${tag}${isNow ? '<i class="nwb">сейчас</i>' : ''}</span></div>`;
 }
 
@@ -263,20 +281,29 @@ function sDay(bi, d) {
   const mv = d.mv;
   const ttl = d.t;
   const b = D.B[bi];
-  const ss = sunset(d.d, b.ll);
+  const tzOff = S.TRIP && Number.isFinite(S.TRIP.tzOffset) ? S.TRIP.tzOffset : 1;
+  const ss = sunset(d.d, b.ll, tzOff);
+  const isLastSingle = isSingleBase() && D.DKEYS.length && d.d === D.DKEYS[D.DKEYS.length - 1];
+  const isEuroLast = (!S.TRIP || S.TRIP.id === 'eurotour') && d.d === '8.02';
   const sub =
-    (d.d === '8.02'
+    (isEuroLast
       ? 'вылет из Будапешта (BUD)'
-      : mv
-        ? 'переезд · ночь: ' + shortN(b.n)
-        : 'база: ' + shortN(b.n)) +
+      : isLastSingle
+        ? S.TRIP && S.TRIP.overview && S.TRIP.overview.outSub
+          ? 'вылет · ' + S.TRIP.overview.outSub
+          : 'вылет'
+        : mv
+          ? 'переезд · ночь: ' + shortN(b.n)
+          : 'база: ' + shortN(b.n)) +
     ' · закат ' +
     ss;
   const f = S.WX && fmtD(S.WX.b[bi], iso(d.d));
   const ice =
     f && f.mn <= 1
       ? [
-          `<strong>Гололёд.</strong> Ночью до ${f.mn}°: утром в тени и на перевалах возможен чёрный лёд — ехать плавно.`
+          isSingleBase()
+            ? `<strong>Скользко утром.</strong> Ночью до ${f.mn}°: на брусчатке, ступенях и набережной возможна наледь — обувь с цепкой подошвой.`
+            : `<strong>Гололёд.</strong> Ночью до ${f.mn}°: утром в тени и на перевалах возможен чёрный лёд — ехать плавно.`
         ]
       : [];
   const am = [...(d.am || []), ...ice];
@@ -295,11 +322,11 @@ export function plRow(s, j, bi) {
   if (tk) {
     const p = String(tk.p || '').trim();
     const isF =
-      !!tk.f && (!p || /^бесплатно$/i.test(p) || /^0\s*(?:€|eur|chf|huf|ft)?$/i.test(p));
+      !!tk.f && (!p || /^бесплатно$/i.test(p) || /^0\s*(?:€|eur|chf|huf|ft|₺|try|tl)?$/i.test(p));
     const lbl = isF ? 'Бесплатно' : shortBadge(p, 18);
     if (lbl) chip = `<span class="pl-tkt${isF ? ' free' : ''}">${escH(lbl)}</span>`;
   } else if (isFood && D.PRICE[s[0]]) {
-    const fm = String(D.PRICE[s[0]]).match(/^((?:~|≈)?(?:€|CHF)\s*[\d.,–-]+)/i);
+    const fm = String(D.PRICE[s[0]]).match(/^((?:~|≈)?(?:(?:€|CHF|₺)\s*[\d.,–-]+|[\d.,–-]+\s*(?:₺|TL|TRY)))/i);
     if (fm) chip = `<span class="pl-tkt">${escH(fm[1].trim())}</span>`;
   }
   let pkTag = '';
@@ -366,7 +393,7 @@ export function vpRow(v, d, showDay) {
   if (v.tkt) {
     const p = String(v.tkt.p || '').trim();
     const isF =
-      !!v.tkt.f && (!p || /^бесплатно$/i.test(p) || /^0\s*(?:€|eur|chf|huf|ft)?$/i.test(p));
+      !!v.tkt.f && (!p || /^бесплатно$/i.test(p) || /^0\s*(?:€|eur|chf|huf|ft|₺|try|tl)?$/i.test(p));
     const lbl = isF ? 'Бесплатно' : shortBadge(p, 18);
     if (lbl) chip = `<span class="pl-tkt${isF ? ' free' : ''}">${escH(lbl)}</span>`;
   }
@@ -426,7 +453,9 @@ export function renderGuide() {
         `<div class="sd"><div class="sdh"><div class="sdd">${svgI(g.ic, '')}</div><div class="sdt"><h4>${g.t}</h4></div></div>${g.rows.map(r => `<div class="sr"><b>${r[0]}</b><span>${lnk(r[1])}</span></div>`).join('')}</div>`
     ).join('');
   } else {
-    h = `<div class="sd"><div class="sdh"><div class="sdd">${svgI('lnk', '')}</div><div class="sdt"><h4>Все брони и слоты</h4><small>⏳ включая рестораны и виньетки</small></div></div>${D.BK.map(x => `<div class="sr"><b>${x[0]}</b><span>${lnk(x[1])}</span></div>`).join('')}</div>`;
+    const isEuro = !S.TRIP || S.TRIP.id === 'eurotour';
+    const bkSub = isEuro ? '⏳ включая рестораны и виньетки' : '⏳ рестораны и билеты';
+    h = `<div class="sd"><div class="sdh"><div class="sdd">${svgI('lnk', '')}</div><div class="sdt"><h4>Все брони и слоты</h4><small>${bkSub}</small></div></div>${D.BK.map(x => `<div class="sr"><b>${x[0]}</b><span>${lnk(x[1])}</span></div>`).join('')}</div>`;
   }
   const sbd = $('#sbody');
   if (sbd) {
@@ -440,13 +469,17 @@ export async function openGuide(t = 'chk') {
   clearTimeout(_sheetPopTimer);
   _sheetPopTimer = null;
   const seq = ++_sheetSeq;
+  const tripSeq = getTripSeq();
   const sheet = $('#sheet');
   S.SGUIDE = true;
   S.GTAB = GTABS.includes(t) ? t : 'chk';
-  const cc = document.documentElement.dataset.ctry || 'fr';
+  const cc = document.documentElement.dataset.ctry || (S.TRIP && S.TRIP.cc) || 'fr';
   sheet.dataset.ctry = cc;
   setSheetTabs('guide');
-  $('#shd').innerHTML = `<div class="num">${svgI('chk', '')}</div><div><div class="nm">Подготовка и справочник</div><div class="sub">Eurotour · 7 стран · 20.01–08.02.2027</div></div><button class="x" id="shx" aria-label="Закрыть">${svgI('x', '')}</button>`;
+  const gSub = S.TRIP
+    ? `${escH(S.TRIP.titleLong || S.TRIP.titleShort)} · ${escH(S.TRIP.dates)}`
+    : 'Eurotour · 7 стран · 20.01–08.02.2027';
+  $('#shd').innerHTML = `<div class="num">${svgI('chk', '')}</div><div><div class="nm">Подготовка и справочник</div><div class="sub">${gSub}</div></div><button class="x" id="shx" aria-label="Закрыть">${svgI('x', '')}</button>`;
   $('#shx').onclick = closeSheet;
   sheet.classList.add('on');
   sheet.setAttribute('aria-hidden', 'false');
@@ -455,14 +488,14 @@ export async function openGuide(t = 'chk') {
     const sbd = $('#sbody');
     if (sbd) sbd.innerHTML = '<div class="grp">Загрузка справочника…</div>';
     try {
-      await ensureGuide();
+      await ensureGuide(S.TRIP);
     } catch (e) {
-      if (seq === _sheetSeq && sbd) {
+      if (seq === _sheetSeq && tripSeq === getTripSeq() && sbd) {
         sbd.innerHTML = '<div class="grp">Не удалось загрузить справочник — проверьте сеть</div>';
       }
       return;
     }
-    if (seq !== _sheetSeq) return;
+    if (seq !== _sheetSeq || tripSeq !== getTripSeq()) return;
   }
   renderGuide();
 }
@@ -506,21 +539,40 @@ export function renderTab() {
   } else if (S.stab === 'days') {
     h = b.days.map(d => sDay(S.sb, d)).join('');
   } else {
-    const o = b.h;
-    const io = o.io.split(' / ');
-    h = `<div class="sd"><div class="sdh"><div class="sdd">${svgI('bed', '')}</div><div class="sdt"><h4>${o.n}</h4><small>${o.w}</small></div></div>
+    const o = b.h || {};
+    const io = String(o.io || '').split(' / ');
+    const isEuro = !S.TRIP || S.TRIP.id === 'eurotour';
+    const taxRow = o.tax
+      ? ['tkt', 'Налог', lnk(o.tax)]
+      : isEuro
+        ? ['tkt', 'Налог', 'City Tax / Kurtaxe €2–6 с чел./ночь (спросите гостевую карту!)']
+        : null;
+    const bookLbl = o.u
+      ? /airbnb/i.test(o.u)
+        ? 'Открыть на Airbnb'
+        : /booking/i.test(o.u)
+          ? 'Искать на Booking'
+          : 'Бронирование'
+      : '';
+    const bookBtn = o.u
+      ? `<a class="btn btn-primary" href="${escAttr(o.u)}" target="_blank" rel="noopener">${svgI('lnk')}${bookLbl}</a>`
+      : '';
+    const mapBtn = o.m
+      ? `<a class="btn ${o.u ? 'btn-secondary' : 'btn-primary'}" href="${escAttr(o.m)}" target="_blank" rel="noopener">${svgI('pin')}На карте</a>`
+      : '';
+    h = `<div class="sd"><div class="sdh"><div class="sdd">${svgI('bed', '')}</div><div class="sdt"><h4>${escH(o.n || b.n)}</h4><small>${escH(o.w || '')}</small></div></div>
       ${[
-        ['ci', 'Заселение', `<b>${b.days[0].d}</b> · ${io[0]}`],
+        ['ci', 'Заселение', b.days && b.days[0] ? `<b>${b.days[0].d}</b>${io[0] ? ' · ' + io[0] : ''}` : ''],
         ['co', 'Выезд', `<b>${coD(S.sb)}</b> · ${io[1] || '—'}`],
         ['car', 'Парковка', lnk(o.p || '')],
         ['idc', 'Статус', lnk(o.o || '')],
-        ['tkt', 'Налог', 'City Tax / Kurtaxe €2–6 с чел./ночь (спросите гостевую карту!)']
+        taxRow
       ]
-        .filter(r => r[2])
+        .filter(r => r && r[2])
         .map(r => `<div class="hrw">${svgI(r[0], '')}<span>${r[1]}</span><div>${r[2]}</div></div>`)
         .join('')}
-      <div class="hl"><a class="btn btn-primary" href="${o.u}" target="_blank" rel="noopener">${svgI('lnk')}Искать на Booking</a><a class="btn btn-secondary" href="${o.m}" target="_blank" rel="noopener">${svgI('pin')}Район на карте</a></div>
-      ${D.HNOTE[S.sb] ? `<div class="sn nt"><b>На что смотреть</b><span>${D.HNOTE[S.sb]}</span></div>` : ''}</div>`;
+      ${bookBtn || mapBtn ? `<div class="hl">${bookBtn}${mapBtn}</div>` : ''}
+      ${D.HNOTE[S.sb] ? `<div class="sn nt"><b>На что смотреть</b><span>${lnk(D.HNOTE[S.sb])}</span></div>` : ''}</div>`;
   }
   if (S.stab === 'days') h += bkBlock(S.SDAY ? [S.SDAY] : b.days.map(d => d.d));
   if (S.stab === 'days' && !S.SDAY) h += srcLinks(S.sb);
@@ -539,6 +591,7 @@ export async function openSheet(i, tab, dk) {
   clearTimeout(_sheetPopTimer);
   _sheetPopTimer = null;
   const seq = ++_sheetSeq;
+  const tripSeq = getTripSeq();
   const sheet = $('#sheet');
   S.SGUIDE = false;
   setSheetTabs('base');
@@ -546,6 +599,7 @@ export async function openSheet(i, tab, dk) {
   S.stab = tab;
   S.SDAY = dk || null;
   const b = D.B[i];
+  if (!b) return;
   const cc = ctB(i);
   setCtry(cc);
   sheet.dataset.ctry = cc;
@@ -564,7 +618,7 @@ export async function openSheet(i, tab, dk) {
       ? `<div class="num">${svgI(legIco, '')}</div><div><div class="nm">${shortN(D.B[i - 1].n)} → ${shortN(b.n)}</div><div class="sub">${legKind} · ${b.days[0].wd}, ${b.days[0].d} · ${b.leg.t} · ${b.leg.k}</div></div>`
       : dd
         ? `<div class="num">${S.SDAY.split('.')[0]}</div><div><div class="nm">${dd.t}</div><div class="sub">${dd.wd}, ${S.SDAY.split('.')[0]} ${monFull(S.SDAY)} · база ${shortN(b.n)}</div></div>`
-        : `<div class="num">${i + 1}</div><div><div class="nm">${b.n}</div><div class="sub">${b.dt} · ${b.ni} ${nw(b.ni)} · ${b.w}</div></div>`) +
+        : `<div class="num">${isSingleBase() ? svgI('bed', '') : i + 1}</div><div><div class="nm">${b.n}</div><div class="sub">${b.dt} · ${b.ni} ${nw(b.ni)} · ${b.w}</div></div>`) +
     `<button class="x" id="shx" aria-label="Закрыть">${svgI('x', '')}</button>`;
   $('#shx').onclick = closeSheet;
   sheet.classList.add('on');
@@ -574,11 +628,11 @@ export async function openSheet(i, tab, dk) {
     const sbd = $('#sbody');
     if (sbd) sbd.innerHTML = '<div class="grp">Загрузка…</div>';
     const results = await Promise.allSettled([
-      ensurePlacesExtra(),
-      ensureGuide(),
-      ensureViewpoints()
+      ensurePlacesExtra(S.TRIP),
+      ensureGuide(S.TRIP),
+      ensureViewpoints(S.TRIP)
     ]);
-    if (seq !== _sheetSeq) return;
+    if (seq !== _sheetSeq || tripSeq !== getTripSeq()) return;
     if (results.every(r => r.status === 'rejected')) {
       showToast('Часть данных не загрузилась — проверьте сеть', 3500);
     }
@@ -606,6 +660,10 @@ export function initSheetEvents() {
 
   S.actions.renderTab = renderTab;
   S.actions.closeSheet = closeSheet;
+  S.actions.openHome = () => {
+    S.SLEG = 0;
+    openSheet(0, 'home');
+  };
 
   if (guideBtn) guideBtn.onclick = () => openGuide('chk');
 

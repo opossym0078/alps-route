@@ -5,6 +5,8 @@ import { svgI } from './icons.js';
 import { hv, rtSegs, daySegs, dayPts, segCountrySlices, trimEnds, sliceTrim } from './geo.js';
 import {
   D,
+  isSingleBase,
+  getTripSeq,
   ensureBasemap,
   ensurePlacesExtra,
   ctB,
@@ -36,7 +38,7 @@ const XFER_HUB_KM = 0.06;
 const BASE_GAP_X = 6;
 const BASE_GAP_Y = 4;
 const ANIM_DUR = 0.36;
-const HUB_ICONS = new Set(['trn', 'car', 'bus', 'pln', 'cbl']);
+const HUB_ICONS = new Set(['trn', 'car', 'bus', 'pln', 'cbl', 'boat', 'shp']);
 const BOAT_COL = () => (DARK() ? '#58c4dc' : '#0e7490');
 
 let _drwId = 0;
@@ -198,6 +200,29 @@ function hideBgRoutes(map) {
   if (_bgRouteGrp && map && map.hasLayer(_bgRouteGrp)) {
     map.removeLayer(_bgRouteGrp);
   }
+}
+
+export function resetMapForTrip() {
+  if (_drwOff) {
+    _drwOff();
+    _drwOff = null;
+  }
+  ++_drwId;
+  stopMapAnim(S.map);
+  cancelDeclutter();
+  hidePop();
+  hideBgRoutes(S.map);
+  _bgRouteGrp = null;
+  _bgRouteLines = null;
+  _bgRouteColor = null;
+  if (S.lyrRoute) S.lyrRoute.clearLayers();
+  if (S.lyrSights) S.lyrSights.clearLayers();
+  if (S.lyrBases) S.lyrBases.clearLayers();
+  if (S.lyrView) S.lyrView.clearLayers();
+  S.BT = [];
+  S.TRIMS = [];
+  _lastTrimZoom = null;
+  _lastEqKey = '';
 }
 
 export function trimSegGroup(t) {
@@ -592,7 +617,7 @@ export function eqH() {
   if (!c) return;
   let off = true;
   try {
-    off = WIDE() || !!S.DAY || !!S.LEGM;
+    off = WIDE() || (!isSingleBase() && (!!S.DAY || !!S.LEGM));
   } catch (e) {}
   if (off) {
     if (_lastEqKey) {
@@ -609,7 +634,8 @@ export function eqH() {
     }
     return;
   }
-  const key = innerWidth + ':' + ks.length;
+  const tid = (S.TRIP && S.TRIP.id) || '';
+  const key = tid + ':' + innerWidth + ':' + ks.length;
   if (key === _lastEqKey) return;
   c.style.removeProperty('--eqH');
   c.style.setProperty('--eqH', Math.max(...ks.map(x => x.offsetHeight)) + 'px');
@@ -621,7 +647,7 @@ export function curCardH() {
   if (!c) return 0;
   try {
     const el =
-      S.DAY || S.LEGM
+      !isSingleBase() && (S.DAY || S.LEGM)
         ? c.firstElementChild
         : c.querySelector('.card2.cur') || c.firstElementChild;
     if (!el) return c.offsetHeight;
@@ -643,6 +669,7 @@ export function layout() {
   if (_lastTopH !== th) {
     _lastTopH = th;
     document.documentElement.style.setProperty('--topH', th + 'px');
+    document.documentElement.style.setProperty('--topInnerH', oh + 'px');
   }
   S.topH = w ? 0 : th;
   S.cardsH = w ? 0 : curCardH();
@@ -717,7 +744,11 @@ export function renderViewpoints() {
   vpItemsForView().forEach(({ v, d, ids }) => {
     const cc =
       v.cc ||
-      (S.DAY ? ctB(D.DAYPLAN[S.DAY].b) : S.cur > 0 ? ctB(S.cur - 1) : 'it');
+      (S.DAY
+        ? ctB(D.DAYPLAN[S.DAY].b)
+        : S.cur > 0
+          ? ctB(Math.min(S.cur - 1, Math.max(0, D.B.length - 1)))
+          : (S.TRIP && S.TRIP.cc) || 'it');
     const cls = 'vp ' + (v.t === 'quick' ? 'quick' : 'opt') + (isMini ? ' mini' : '');
     const sz = isMini ? 13 : 24;
     const html = isMini
@@ -910,6 +941,117 @@ export function render(anim = true) {
   S.BT = [];
   S.TRIMS = [];
   _lastTrimZoom = null;
+
+  if (isSingleBase() && D.B.length) {
+    const b0 = D.B[0];
+    const cc0 = ctB(0);
+    const rOpt = { renderer: rdStatic };
+    D.DKEYS.forEach(dk => {
+      const segs = daySegs(D.DAYR[dk]);
+      const past = isPast(dk);
+      segs.forEach(sg => {
+        addStyledSeg(sg, cc0, { lyrRoute, rOpt, on: false, hi: true, past, cls: '' });
+      });
+    });
+    (D.WALK || []).forEach(w => {
+      if (!w.c || w.c.length < 2) return;
+      const wcc = w.cc || cc0;
+      const isXfer = w.kind === 'xfer';
+      const past = isPast(w.d);
+      L.polyline(w.c, {
+        ...rOpt,
+        color: CAS(),
+        weight: isXfer ? 5.5 : 5,
+        opacity: isXfer ? 0.85 : 0.72,
+        interactive: false,
+        lineJoin: 'round',
+        lineCap: 'round'
+      }).addTo(lyrRoute);
+      L.polyline(w.c, {
+        ...rOpt,
+        color: past ? S.GREY : CC(wcc),
+        weight: 2.5,
+        dashArray: isXfer ? '3 6' : '0.5 6',
+        opacity: past ? 0.6 : 0.9,
+        interactive: false,
+        lineJoin: 'round',
+        lineCap: 'round'
+      }).addTo(lyrRoute);
+    });
+    (D.LIFT || []).forEach(lf => {
+      const lcc = lf.cc || cc0;
+      const isBoat = lf.kind === 'boat';
+      const past = isPast(lf.d);
+      const col = past ? S.GREY : isBoat ? BOAT_COL() : CC(lcc);
+      L.polyline(lf.c, {
+        ...rOpt,
+        color: CAS(),
+        weight: 5.5,
+        opacity: 0.82,
+        interactive: false,
+        lineJoin: 'round',
+        lineCap: 'round'
+      }).addTo(lyrRoute);
+      L.polyline(lf.c, {
+        ...rOpt,
+        color: col,
+        weight: 2.8,
+        dashArray: isBoat ? '6 5 2 5' : '6 5',
+        opacity: past ? 0.6 : 0.92,
+        interactive: false,
+        lineJoin: 'round',
+        lineCap: 'round'
+      }).addTo(lyrRoute);
+    });
+    b0.all.forEach((s, j) => {
+      const ll = [s[1], s[2]];
+      const m = L.circleMarker(ll, {
+        renderer: rdStatic,
+        radius: 5,
+        color: CAS(),
+        weight: 1.5,
+        fillColor: CC(ctP(s, 0)),
+        fillOpacity: 1
+      }).addTo(lyrSights);
+      m.on('click', e => {
+        L.DomEvent.stop(e);
+        showPop(0, j);
+      });
+    });
+    const hh = 32;
+    const mBase = L.marker(b0.ll, {
+      icon: L.divIcon({
+        className: '',
+        html: `<div class="bm on" style="width:${hh}px;height:${hh}px;--cc:var(--c-${cc0})">${svgI('bed', '')}</div>`,
+        iconSize: [hh, hh],
+        iconAnchor: [hh / 2, hh / 2]
+      }),
+      zIndexOffset: 2000
+    }).addTo(lyrBases);
+    const d0 = DIR_MAP[b0.lab] || 'right';
+    const o0 =
+      d0 === 'left'
+        ? [-hh / 2 - BASE_GAP_X, 0]
+        : d0 === 'right'
+          ? [hh / 2 + BASE_GAP_X, 0]
+          : d0 === 'top'
+            ? [0, -hh / 2 - BASE_GAP_Y]
+            : [0, hh / 2 + BASE_GAP_Y];
+    mBase.bindTooltip(String(b0.n).split(' · ')[0], {
+      permanent: true,
+      direction: d0,
+      offset: o0,
+      className: 'lb lbase on'
+    });
+    S.BT.push({ m: mBase, d: d0, w: hh, hh });
+    mBase.on('click', e => {
+      L.DomEvent.stop(e);
+      S.actions.openHome && S.actions.openHome();
+    });
+    renderViewpoints();
+    if (!anim || RM()) schedDeclutter(0);
+    return;
+  }
 
   const act = S.cur > 0 ? D.B[S.cur - 1] : null;
   const mergedEnIdx = new Set();
@@ -1240,7 +1382,8 @@ export function renderDay(anim = true) {
   S.TRIMS = [];
   _lastTrimZoom = null;
 
-  showBgRoutes(S.map);
+  if (isSingleBase()) hideBgRoutes(S.map);
+  else showBgRoutes(S.map);
 
   const st = stopsOf(dayKey);
   const r = D.DAYR[dayKey];
@@ -1275,7 +1418,7 @@ export function renderDay(anim = true) {
     }
   });
 
-  if (pureWalk && !dayWalks.length) {
+  if (pureWalk && !dayWalks.length && !dayLifts.length && !isSingleBase()) {
     L.polyline(
       st.map(s => s.ll),
       {
@@ -1300,12 +1443,13 @@ export function renderDay(anim = true) {
     DRAW(casL, fgL, anim, ovL);
   }
 
-  if (pts.length) {
+  const routedPts = [...pts, ...dayWalks.flatMap(w => w.c), ...dayLifts.flatMap(l => l.c)];
+  if (!isSingleBase() && routedPts.length) {
     st.forEach(s => {
       if (s.base != null || s.walk || D.PARK[s.n] || liftStops.has(s.n) || suppressedStops.has(s.n)) return;
       let bd = 1e9;
       let bp = null;
-      for (const p of pts) {
+      for (const p of routedPts) {
         const d = hv(p, s.ll);
         if (d < bd) {
           bd = d;
@@ -1332,7 +1476,7 @@ export function renderDay(anim = true) {
     if (s.base != null) {
       if (seen.has(s.base)) return;
       seen.add(s.base);
-      const lab = String(s.base + 1);
+      const lab = isSingleBase() ? svgI('bed', '') : String(s.base + 1);
       const hh = 28;
       const w = hh;
       const m = L.marker(s.ll, {
@@ -1564,11 +1708,14 @@ export function renderDay(anim = true) {
             L.DomEvent.stop(e);
             showPop({
               mid: 1,
+              ic: isBoat ? 'boat' : 'cbl',
               n: mName,
               ll: mll,
               d: dayKey,
-              dr: `Промежуточная станция · ${lf.n}`,
-              ds: `Сквозная гондола ${lf.n} — выход из кабины не требуется.`,
+              dr: isBoat ? `Промежуточный причал · ${lf.n}` : `Промежуточная станция · ${lf.n}`,
+              ds: isBoat
+                ? `Промежуточная остановка парома ${lf.n} — сходить не требуется.`
+                : `Сквозная гондола ${lf.n} — выход из кабины не требуется.`,
               cc
             });
           });
@@ -1804,15 +1951,17 @@ export function schedPlacePop() {
 
 export async function showPop(bi, si) {
   const seq = ++_popSeq;
+  const tripSeq = getTripSeq();
   const savedPrev = _pendingPrev;
   _pendingPrev = null;
   const ob = typeof bi === 'object' && bi !== null;
   if (!D.placesExtraLoaded && (!ob || bi.pk || bi.hub)) {
     try {
-      await ensurePlacesExtra();
+      await ensurePlacesExtra(S.TRIP);
     } catch (e) {}
-    if (seq !== _popSeq) return;
+    if (seq !== _popSeq || tripSeq !== getTripSeq()) return;
   }
+  if (!ob && (!D.B[bi] || !D.B[bi].all[si])) return;
 
   const pop = $('#pop');
   const map = S.map;
@@ -1829,7 +1978,7 @@ export async function showPop(bi, si) {
 
   let ll;
   let title;
-  const dayFallbackCc = S.DAY && D.DAYPLAN[S.DAY] ? ctB(D.DAYPLAN[S.DAY].b) : 'fr';
+  const dayFallbackCc = S.DAY && D.DAYPLAN[S.DAY] ? ctB(D.DAYPLAN[S.DAY].b) : (S.TRIP && S.TRIP.cc) || 'fr';
 
   if (ob) {
     ll = bi.vp ? bi.v.ll : bi.ll;
@@ -1896,7 +2045,7 @@ export async function showPop(bi, si) {
       pop.innerHTML = `<div class="pic">${svgI('xf', '')}</div><div class="pop-main"><h3>${escH(bi.n)}</h3><p class="pop-meta"><b>${escH(bi.d)}</b> · <span class="drv">${escH(bi.dr)}</span></p>${!hasHubDesc && bi.ds ? `<p class="pop-desc">${escH(bi.ds)}</p>` : ''}${hubBody}<div class="hl"><a class="btn btn-secondary" href="${escAttr(xMap)}" target="_blank" rel="noopener">${svgI('pin')}Google Maps</a>${extraBtns}</div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
     } else if (bi.mid) {
       const mMap = gSearchU(bi.n);
-      pop.innerHTML = `<div class="pic">${svgI('cbl', '')}</div><div class="pop-main"><h3>${escH(bi.n)}</h3><p class="pop-meta"><b>${escH(bi.d)}</b> · <span class="drv">${escH(bi.dr)}</span></p><p class="pop-desc">${escH(bi.ds)}</p><div class="hl"><a class="btn btn-secondary" href="${escAttr(mMap)}" target="_blank" rel="noopener">${svgI('pin')}На карте</a></div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
+      pop.innerHTML = `<div class="pic">${svgI(bi.ic || 'cbl', '')}</div><div class="pop-main"><h3>${escH(bi.n)}</h3><p class="pop-meta"><b>${escH(bi.d)}</b> · <span class="drv">${escH(bi.dr)}</span></p><p class="pop-desc">${escH(bi.ds)}</p><div class="hl"><a class="btn btn-secondary" href="${escAttr(mMap)}" target="_blank" rel="noopener">${svgI('pin')}На карте</a></div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
     } else {
       const pki = getParkData(bi.s, ll);
       const pkData =
@@ -2038,6 +2187,7 @@ export async function showPop(bi, si) {
 }
 
 export function hidePop() {
+  ++_popSeq;
   if (!_suppressFlyForPop) {
     ++_dotClickSeq;
     _pendingPrev = null;

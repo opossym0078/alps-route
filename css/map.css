@@ -59,6 +59,11 @@ html[data-theme=dark] .leaflet-container .leaflet-control-attribution a {
   background: color-mix(in srgb, var(--cc, var(--route)) 80%, #000);
   font-size: 13px;
 }
+.bm svg {
+  width: 15px;
+  height: 15px;
+  display: block;
+}
 html[data-theme=dark] .bm {
   border-color: #1c1917;
   box-shadow: 0 3px 10px rgba(0, 0, 0, .5);

@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "trips": [
+    {
+      "id": "istanbul",
+      "titleLong": "Стамбул · Турция",
+      "titleShort": "Стамбул",
+      "titleMin": "Стамбул",
+      "dates": "16.01–20.01",
+      "docTitle": "Стамбул · 16–20 янв 2027",
+      "cc": "tr",
+      "tz": "Europe/Istanbul",
+      "tzOffset": 3,
+      "startIso": "2027-01-16T00:00:00+03:00",
+      "endIso": "2027-01-20T12:45:00+03:00",
+      "dataDir": "./data/istanbul",
+      "chkKey": "eurotour_chk_istanbul",
+      "offKey": "eurotour_off_istanbul",
+      "wxKey": "eurotour_wx_istanbul",
+      "offEstMb": 8,
+      "singleBase": true,
+      "overview": {
+        "title": "Стамбул",
+        "countries": [
+          "tr"
+        ],
+        "statsMain": "5 дней · пешком и паромы",
+        "statsSub": "Галата · Бююкада · Балат · Азия",
+        "nights": 4,
+        "inTitle": "Прилёт",
+        "inDate": "сб 16.01",
+        "inSub": "SU 2130 · IST 13:45",
+        "outTitle": "Вылет",
+        "outDate": "ср 20.01",
+        "outSub": "TK 1825 · IST 12:45 → CDG"
+      }
+    },
+    {
+      "id": "eurotour",
+      "titleLong": "Eurotour · 7 стран",
+      "titleShort": "Eurotour · 7 стран",
+      "titleMin": "Eurotour",
+      "dates": "20.01–8.02",
+      "docTitle": "Eurotour · 20 янв – 8 фев 2027",
+      "cc": "fr",
+      "tz": "Europe/Berlin",
+      "tzOffset": 1,
+      "startIso": "2027-01-20T12:45:00+03:00",
+      "endIso": "2027-02-08T23:59:59+01:00",
+      "dataDir": "./data",
+      "chkKey": "eurotour_chk_v3",
+      "chkFallback": "alps_chk_v3",
+      "offKey": "eurotour_off_v3",
+      "offFallback": "alps_off_v3",
+      "wxKey": "alps_wx3",
+      "offEstMb": 43,
+      "singleBase": false,
+      "overview": {
+        "title": "Eurotour",
+        "countries": [
+          "fr",
+          "de",
+          "ch",
+          "li",
+          "at",
+          "it",
+          "hu"
+        ],
+        "statsSub": "8 баз · авто 11 сут. + 3 поезда",
+        "nights": 19,
+        "inTitle": "Прилёт",
+        "inDate": "ср 20.01",
+        "inSub": "Париж CDG T1 · TK 1825 14:30",
+        "outTitle": "Вылет",
+        "outDate": "пн 8.02",
+        "outSub": "Будапешт BUD · 20-й день визы"
+      }
+    }
+  ]
+}

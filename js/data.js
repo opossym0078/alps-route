@@ -2,7 +2,7 @@
 
 import { decodePoly5, hv, rtPts } from './geo.js';
 import { svgI } from './icons.js';
-import { escH } from './state.js';
+import { S, escH } from './state.js';
 
 export const D = {
   B: [],
@@ -78,165 +78,343 @@ function hydrateSeg(sg, polylines) {
   return sg;
 }
 
-export async function loadCoreData() {
-  if (D.coreLoaded) return D;
-  const [it, rt] = await Promise.all([
-    fetchJson('./data/itinerary.json'),
-    fetchJson('./data/routes.json')
-  ]);
+let _tripsPromise = null;
+let _tripsList = null;
+const _tripCache = new Map();
+let _activeTripId = null;
+let _pendingTripId = null;
+let _tripSeq = 0;
 
-  D.B = it.B || [];
-  D.DAYPLAN = it.DAYPLAN || {};
-  D.NAME = it.NAME || {};
-  D.PARK = it.PARK || {};
-  D.PLACE_CC = it.PLACE_CC || {};
-  D.MVD = new Set(it.MVD || []);
-  D.TRN_DAY = it.TRN_DAY || {};
-  D.L_END = it.L_END || null;
-  if (it.AIR_IN) D.AIR_IN = it.AIR_IN;
-  if (it.AIR_OUT) D.AIR_OUT = it.AIR_OUT;
+export function getTripSeq() {
+  return _tripSeq;
+}
 
-  const polylines = rt.polylines || {};
-  D.POLYLINES = polylines;
+export function bumpTripSeq(tripId = null) {
+  if (tripId !== null) _pendingTripId = tripId;
+  return ++_tripSeq;
+}
 
-  D.ROUTES = (rt.routes || []).map(r => {
-    if (Array.isArray(r)) return { s: [{ p: r }], xf: [] };
-    return {
-      ...r,
-      s: (r.s || []).map(sg => hydrateSeg({ ...sg }, polylines)),
-      xf: r.xf || []
-    };
-  });
+export function isSingleBase() {
+  return Boolean((S.TRIP && S.TRIP.singleBase) || D.B.length === 1);
+}
 
-  const dayr = {};
-  for (const [k, v] of Object.entries(rt.dayr || {})) {
-    dayr[k] = {
-      ...v,
-      s: (v.s || []).map(sg => hydrateSeg({ ...sg }, polylines))
-    };
+export async function loadTripsRegistry() {
+  if (_tripsList) return _tripsList;
+  if (!_tripsPromise) {
+    _tripsPromise = fetchJson('./data/trips.json')
+      .then(j => {
+        const list = Array.isArray(j) ? j : (j && Array.isArray(j.trips) ? j.trips : []);
+        _tripsList = list;
+        return list;
+      })
+      .catch(err => {
+        _tripsPromise = null;
+        throw err;
+      });
   }
-  D.DAYR = dayr;
-  D.STRIP_GRAD = rt.stripGrad || {};
+  return _tripsPromise;
+}
 
-  D.WALK = (rt.walk || []).map(w => ({
-    ...w,
-    c: Array.isArray(w.c) ? w.c : decodePoly5(w.poly)
-  }));
+function getCacheEntry(trip) {
+  let entry = _tripCache.get(trip.id);
+  if (!entry) {
+    entry = {
+      trip,
+      core: null,
+      corePromise: null,
+      placesExtra: null,
+      placesExtraPromise: null,
+      viewpoints: null,
+      viewpointsPromise: null,
+      guide: null,
+      guidePromise: null
+    };
+    _tripCache.set(trip.id, entry);
+  }
+  return entry;
+}
 
-  D.LIFT = (rt.lift || []).map(lf => ({
-    ...lf,
-    c: Array.isArray(lf.c) ? lf.c : decodePoly5(lf.poly)
-  }));
+function applyPlacesExtraToD(j) {
+  D.DESC = (j && j.DESC) || {};
+  D.PRICE = (j && j.PRICE) || {};
+  D.MAPS_URL = (j && j.MAPS_URL) || {};
+  D.SITE = (j && j.SITE) || {};
+  D.SITE_LABEL = (j && j.SITE_LABEL) || {};
+  D.TICKET = (j && j.TICKET) || {};
+  D.PARK_INFO = (j && j.PARK_INFO) || {};
+  D.PARK_DATA = (j && j.PARK_DATA) || {};
+  D.MENU = (j && j.MENU) || {};
+  D.placesExtraLoaded = !!j;
+}
 
-  D.LEGL = rt.legl || {};
-  D.XFER = rt.xfer || {};
-  D.ELEV = rt.elev || {};
+function applyViewpointsToD(j) {
+  D.VIEWPOINTS = (j && j.VIEWPOINTS) || {};
+  D.VP_MAP = {};
+  Object.entries(D.VIEWPOINTS).forEach(([d, a]) => {
+    (a || []).forEach(v => {
+      D.VP_MAP[v.id] = { v, d };
+    });
+  });
+  D.viewpointsLoaded = !!j;
+}
 
-  D.B.forEach((b, i) => {
-    b.x = [];
-    b.all = [...b.en, ...b.pl];
-    b.route = D.ROUTES[i] || { s: [], xf: [] };
+function applyGuideToD(j) {
+  D.BORDER = (j && j.BORDER) || {};
+  D.HNOTE = (j && j.HNOTE) || {};
+  D.AM_MAP = (j && j.AM_MAP) || {};
+  D.TM_MAP = (j && j.TM_MAP) || {};
+  D.BK = (j && j.BK) || [];
+  D.CHECKLIST = (j && j.CHECKLIST) || [];
+  D.GUIDE_SECS = (j && j.GUIDE_SECS) || [];
+  D.B.forEach(b => {
     b.days.forEach(d => {
-      d.mv = D.MVD.has(d.d);
       if (D.AM_MAP[d.d]) d.am = D.AM_MAP[d.d];
+      else delete d.am;
       if (D.TM_MAP[d.d]) d.tm = D.TM_MAP[d.d];
+      else delete d.tm;
     });
   });
+  D.guideLoaded = !!j;
+}
 
-  D.routeAll = D.B.flatMap(b => rtPts(b.route));
-  D.DKEYS = Object.keys(D.DAYPLAN);
-  _chronCache.clear();
-  D.IDX = {};
-  D.B.forEach((b, bi) => {
-    b.all.forEach((s, si) => {
-      if (!D.IDX[s[0]]) D.IDX[s[0]] = { bi, si, s };
-    });
-  });
-
-  D.TOT_KM = Object.values(D.DAYR).reduce((a, r) => a + ((r && r.km) || 0), 0);
-  D.TOT_KM_S = String(D.TOT_KM).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+function applyCoreEntryToD(entry) {
+  const c = entry.core;
+  D.B = c.B;
+  D.DAYPLAN = c.DAYPLAN;
+  D.NAME = c.NAME;
+  D.PARK = c.PARK;
+  D.PLACE_CC = c.PLACE_CC;
+  D.MVD = c.MVD;
+  D.TRN_DAY = c.TRN_DAY;
+  D.L_END = c.L_END;
+  D.AIR_IN = c.AIR_IN;
+  D.AIR_OUT = c.AIR_OUT;
+  D.POLYLINES = c.POLYLINES;
+  D.ROUTES = c.ROUTES;
+  D.DAYR = c.DAYR;
+  D.STRIP_GRAD = c.STRIP_GRAD;
+  D.WALK = c.WALK;
+  D.LIFT = c.LIFT;
+  D.LEGL = c.LEGL;
+  D.XFER = c.XFER;
+  D.ELEV = c.ELEV;
+  D.routeAll = c.routeAll;
+  D.DKEYS = c.DKEYS;
+  D.IDX = c.IDX;
+  D.TOT_KM = c.TOT_KM;
+  D.TOT_KM_S = c.TOT_KM_S;
   D.coreLoaded = true;
+  _chronCache.clear();
+  applyPlacesExtraToD(entry.placesExtra);
+  applyViewpointsToD(entry.viewpoints);
+  applyGuideToD(entry.guide);
+}
+
+export async function loadTripCore(trip, seq = _tripSeq) {
+  const target = trip || S.TRIP || { id: 'eurotour', dataDir: './data', cc: 'fr' };
+  const dir = String(target.dataDir || './data').replace(/\/+$/, '');
+  const entry = getCacheEntry(target);
+
+  if (!entry.core) {
+    if (!entry.corePromise) {
+      entry.corePromise = Promise.all([
+        fetchJson(`${dir}/itinerary.json`),
+        fetchJson(`${dir}/routes.json`)
+      ])
+        .then(([it, rt]) => {
+          const B = it.B || [];
+          const DAYPLAN = it.DAYPLAN || {};
+          const NAME = it.NAME || {};
+          const PARK = it.PARK || {};
+          const PLACE_CC = it.PLACE_CC || {};
+          const MVD = new Set(it.MVD || []);
+          const TRN_DAY = it.TRN_DAY || {};
+          const L_END = it.L_END || null;
+          const AIR_IN = it.AIR_IN || [49.0097, 2.5479];
+          const AIR_OUT = it.AIR_OUT || [47.4394, 19.2619];
+
+          const polylines = rt.polylines || {};
+          const ROUTES = (rt.routes || []).map(r => {
+            if (Array.isArray(r)) return { s: [{ p: r }], xf: [] };
+            return {
+              ...r,
+              s: (r.s || []).map(sg => hydrateSeg({ ...sg }, polylines)),
+              xf: r.xf || []
+            };
+          });
+
+          const DAYR = {};
+          for (const [k, v] of Object.entries(rt.dayr || {})) {
+            DAYR[k] = {
+              ...v,
+              s: (v.s || []).map(sg => hydrateSeg({ ...sg }, polylines))
+            };
+          }
+          const STRIP_GRAD = rt.stripGrad || {};
+
+          const WALK = (rt.walk || []).map(w => ({
+            ...w,
+            c: Array.isArray(w.c) ? w.c : decodePoly5(w.poly)
+          }));
+
+          const LIFT = (rt.lift || []).map(lf => ({
+            ...lf,
+            c: Array.isArray(lf.c) ? lf.c : decodePoly5(lf.poly)
+          }));
+
+          const LEGL = rt.legl || {};
+          const XFER = rt.xfer || {};
+          const ELEV = rt.elev || {};
+
+          B.forEach((b, i) => {
+            b.x = [];
+            b.en = b.en || [];
+            b.pl = b.pl || [];
+            b.all = [...b.en, ...b.pl];
+            b.route = ROUTES[i] || { s: [], xf: [] };
+            (b.days || []).forEach(d => {
+              d.mv = MVD.has(d.d);
+            });
+          });
+
+          const routeAll = B.flatMap(b => rtPts(b.route));
+          const DKEYS = Object.keys(DAYPLAN);
+          const IDX = {};
+          B.forEach((b, bi) => {
+            b.all.forEach((s, si) => {
+              if (!IDX[s[0]]) IDX[s[0]] = { bi, si, s };
+            });
+          });
+
+          const TOT_KM = Object.values(DAYR).reduce((a, r) => a + ((r && r.km) || 0), 0);
+          const TOT_KM_S = String(TOT_KM).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+
+          entry.core = {
+            B,
+            DAYPLAN,
+            NAME,
+            PARK,
+            PLACE_CC,
+            MVD,
+            TRN_DAY,
+            L_END,
+            AIR_IN,
+            AIR_OUT,
+            POLYLINES: polylines,
+            ROUTES,
+            DAYR,
+            STRIP_GRAD,
+            WALK,
+            LIFT,
+            LEGL,
+            XFER,
+            ELEV,
+            routeAll,
+            DKEYS,
+            IDX,
+            TOT_KM,
+            TOT_KM_S
+          };
+          return entry.core;
+        })
+        .catch(err => {
+          entry.corePromise = null;
+          throw err;
+        });
+    }
+    await entry.corePromise;
+  }
+
+  if (seq !== _tripSeq) return D;
+  _activeTripId = target.id;
+  _pendingTripId = target.id;
+  applyCoreEntryToD(entry);
   return D;
 }
 
-let _placesExtraPromise = null;
-export function ensurePlacesExtra() {
-  if (D.placesExtraLoaded) return Promise.resolve(D);
-  if (!_placesExtraPromise) {
-    _placesExtraPromise = fetchJson('./data/places-extra.json')
-      .then(j => {
-        D.DESC = j.DESC || {};
-        D.PRICE = j.PRICE || {};
-        D.MAPS_URL = j.MAPS_URL || {};
-        D.SITE = j.SITE || {};
-        D.SITE_LABEL = j.SITE_LABEL || {};
-        D.TICKET = j.TICKET || {};
-        D.PARK_INFO = j.PARK_INFO || {};
-        D.PARK_DATA = j.PARK_DATA || {};
-        D.MENU = j.MENU || {};
-        D.placesExtraLoaded = true;
-        return D;
-      })
-      .catch(err => {
-        _placesExtraPromise = null;
-        throw err;
-      });
-  }
-  return _placesExtraPromise;
+export function loadCoreData(trip) {
+  return loadTripCore(trip, _tripSeq);
 }
 
-let _viewpointsPromise = null;
-export function ensureViewpoints() {
-  if (D.viewpointsLoaded) return Promise.resolve(D);
-  if (!_viewpointsPromise) {
-    _viewpointsPromise = fetchJson('./data/viewpoints.json')
+export function ensurePlacesExtra(trip = S.TRIP) {
+  const target = trip || { id: _activeTripId || 'eurotour', dataDir: './data' };
+  const entry = getCacheEntry(target);
+  if (entry.placesExtra) {
+    if (_activeTripId === target.id && _pendingTripId === target.id && !D.placesExtraLoaded) {
+      applyPlacesExtraToD(entry.placesExtra);
+    }
+    return Promise.resolve(D);
+  }
+  if (!entry.placesExtraPromise) {
+    const dir = String(target.dataDir || './data').replace(/\/+$/, '');
+    entry.placesExtraPromise = fetchJson(`${dir}/places-extra.json`)
       .then(j => {
-        D.VIEWPOINTS = j.VIEWPOINTS || {};
-        D.VP_MAP = {};
-        Object.entries(D.VIEWPOINTS).forEach(([d, a]) => {
-          (a || []).forEach(v => {
-            D.VP_MAP[v.id] = { v, d };
-          });
-        });
-        D.viewpointsLoaded = true;
+        entry.placesExtra = j;
+        if (_activeTripId === target.id && _pendingTripId === target.id) {
+          applyPlacesExtraToD(j);
+        }
         return D;
       })
       .catch(err => {
-        _viewpointsPromise = null;
+        entry.placesExtraPromise = null;
         throw err;
       });
   }
-  return _viewpointsPromise;
+  return entry.placesExtraPromise;
 }
 
-let _guidePromise = null;
-export function ensureGuide() {
-  if (D.guideLoaded) return Promise.resolve(D);
-  if (!_guidePromise) {
-    _guidePromise = fetchJson('./data/guide.json')
+export function ensureViewpoints(trip = S.TRIP) {
+  const target = trip || { id: _activeTripId || 'eurotour', dataDir: './data' };
+  const entry = getCacheEntry(target);
+  if (entry.viewpoints) {
+    if (_activeTripId === target.id && _pendingTripId === target.id && !D.viewpointsLoaded) {
+      applyViewpointsToD(entry.viewpoints);
+    }
+    return Promise.resolve(D);
+  }
+  if (!entry.viewpointsPromise) {
+    const dir = String(target.dataDir || './data').replace(/\/+$/, '');
+    entry.viewpointsPromise = fetchJson(`${dir}/viewpoints.json`)
       .then(j => {
-        D.BORDER = j.BORDER || {};
-        D.HNOTE = j.HNOTE || {};
-        D.AM_MAP = j.AM_MAP || {};
-        D.TM_MAP = j.TM_MAP || {};
-        D.BK = j.BK || [];
-        D.CHECKLIST = j.CHECKLIST || [];
-        D.GUIDE_SECS = j.GUIDE_SECS || [];
-        D.B.forEach(b => {
-          b.days.forEach(d => {
-            if (D.AM_MAP[d.d]) d.am = D.AM_MAP[d.d];
-            if (D.TM_MAP[d.d]) d.tm = D.TM_MAP[d.d];
-          });
-        });
-        D.guideLoaded = true;
+        entry.viewpoints = j;
+        if (_activeTripId === target.id && _pendingTripId === target.id) {
+          applyViewpointsToD(j);
+        }
         return D;
       })
       .catch(err => {
-        _guidePromise = null;
+        entry.viewpointsPromise = null;
         throw err;
       });
   }
-  return _guidePromise;
+  return entry.viewpointsPromise;
+}
+
+export function ensureGuide(trip = S.TRIP) {
+  const target = trip || { id: _activeTripId || 'eurotour', dataDir: './data' };
+  const entry = getCacheEntry(target);
+  if (entry.guide) {
+    if (_activeTripId === target.id && _pendingTripId === target.id && !D.guideLoaded) {
+      applyGuideToD(entry.guide);
+    }
+    return Promise.resolve(D);
+  }
+  if (!entry.guidePromise) {
+    const dir = String(target.dataDir || './data').replace(/\/+$/, '');
+    entry.guidePromise = fetchJson(`${dir}/guide.json`)
+      .then(j => {
+        entry.guide = j;
+        if (_activeTripId === target.id && _pendingTripId === target.id) {
+          applyGuideToD(j);
+        }
+        return D;
+      })
+      .catch(err => {
+        entry.guidePromise = null;
+        throw err;
+      });
+  }
+  return entry.guidePromise;
 }
 
 let _basemapPromise = null;
@@ -304,8 +482,10 @@ export function ccForCoord(ll, segs, xfers, fallbackCc = 'fr') {
 export const nm = n => D.NAME[n] || n;
 export const shortN = n => String(n).split(' · ')[0];
 export const nw = n => (n == 1 ? 'ночь' : n < 5 ? 'ночи' : 'ночей');
-export const monFull = k => (k.endsWith('.01') ? 'января' : 'февраля');
-export const monShort = k => (k.endsWith('.01') ? 'янв' : 'фев');
+const _MON_FULL = ['', 'января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
+const _MON_SHORT = ['', 'янв', 'фев', 'мар', 'апр', 'май', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
+export const monFull = k => _MON_FULL[parseInt(String(k).split('.')[1], 10)] || 'января';
+export const monShort = k => _MON_SHORT[parseInt(String(k).split('.')[1], 10)] || 'янв';
 
 export function coD(i) {
   return i < D.B.length - 1
@@ -360,7 +540,7 @@ export function chron(s) {
   const hit = _chronCache.get(key);
   if (hit) return hit;
   const pos = k => (D.DAYPLAN[k] ? D.DAYPLAN[k].s.findIndex(x => x.replace(/^~/, '') === n) : -1);
-  const m = String(s[4]).match(/(\d+)(?:–\d+)?\.(0[12])/);
+  const m = String(s[4]).match(/(\d+)(?:–\d+)?\.(0[1-9]|1[0-2])/);
   const k0 = m ? m[1] + '.' + m[2] : null;
   let res;
   if (k0 && pos(k0) >= 0) {
@@ -394,9 +574,9 @@ export function ownB(s, i) {
 }
 
 export function kindOf(n, i) {
-  if (D.B[i].en.some(s => s[0] === n)) return 'to';
+  if (D.B[i] && Array.isArray(D.B[i].en) && D.B[i].en.some(s => s[0] === n)) return 'to';
   const nx = legB(i + 1);
-  if (nx && nx.en.some(s => s[0] === n)) return 'from';
+  if (nx && Array.isArray(nx.en) && nx.en.some(s => s[0] === n)) return 'from';
   return 'base';
 }
 
@@ -436,7 +616,7 @@ export const shortOf = s => (D.DESC[s[0]] || [])[0] || s[6];
 export function shortBadge(s, mx = 18) {
   s = String(s || '').trim();
   if (!s || s.length <= mx) return s;
-  const par = s.match(/\((~?≈?(?:€|CHF|Ft|\d)[^)]{1,14})\)/);
+  const par = s.match(/\((~?≈?(?:€|CHF|Ft|₺|TL|TRY|\d)[^)]{1,14})\)/);
   const pre = s.split(/\s*[(/·;,]/)[0].trim();
   if (pre && pre.length <= mx) return pre;
   if (par && par[1] && par[1].length <= mx) return par[1];
@@ -528,7 +708,7 @@ export function renderTicketObj(t, icon) {
   const isFood = icon === 'fod' || icon === 'cof';
   const p = String(t.p || '').trim();
   const isPureFree =
-    !!t.f && (!p || /^бесплатно$/i.test(p) || /^0\s*(?:€|eur|chf|huf|ft)?$/i.test(p));
+    !!t.f && (!p || /^бесплатно$/i.test(p) || /^0\s*(?:€|eur|chf|huf|ft|₺|try|tl)?$/i.test(p));
   const subArr = [];
   if (t.d) subArr.push(t.d);
   if (t.n && (!t.d || !t.d.toLowerCase().includes(t.n.toLowerCase()))) subArr.push(t.n);
@@ -551,7 +731,7 @@ export function renderTicket(name, legacyPr, hasPark, icon) {
   if (!pr) return '';
   if (isFood && !/^бесплатно\b/i.test(pr)) {
     const m = pr.match(
-      /^((?:~|≈)?(?:€|CHF)\s*[\d.,–-]+)(?:\s*\(([^)]+)\))?\s*(на двоих)?(?:\s*\((.+)\))?$/i
+      /^((?:~|≈)?(?:(?:€|CHF|₺)\s*[\d.,–-]+|[\d.,–-]+\s*(?:₺|TL|TRY)))(?:\s*\(([^)]+)\))?\s*(на двоих)?(?:\s*\((.+)\))?$/i
     );
     if (m) {
       const bdg = m[1].trim() + (m[3] ? ' / 2' : '');

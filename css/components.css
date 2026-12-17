@@ -472,6 +472,15 @@ html[data-theme=dark] .dtc:hover {
   padding: 0;
   justify-content: center;
 }
+.card2.ov .acts .btn-primary {
+  flex: 1 1 auto;
+  justify-content: center;
+}
+.card2.ov .acts .btn-secondary {
+  flex: 0 0 auto;
+  justify-content: center;
+  padding-inline: 18px;
+}
 
 .acts .btn-secondary,
 .hl .btn-secondary,
@@ -1871,10 +1880,11 @@ html[data-theme=dark] .ckp {
 @media (prefers-reduced-motion: reduce) {
   #sheet, #sheet.on { transition: none; }
   #pop.on { animation: none; }
+  .trip-peek, .tdot i, .trip-arr { transition: none; }
 }
 
 @media (prefers-reduced-transparency: reduce) {
-  #top, .card2, #pop, #gps, #sheet {
+  #top, .trip-peek, .card2, #pop, #gps, #sheet {
     background: var(--color-bg);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
@@ -1882,7 +1892,7 @@ html[data-theme=dark] .ckp {
 }
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  #top, .card2, #pop, #gps, #sheet {
+  #top, .trip-peek, .card2, #pop, #gps, #sheet {
     background: var(--color-bg);
   }
 }

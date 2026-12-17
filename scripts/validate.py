@@ -11,21 +11,18 @@ import json
 import math
 import re
 import sys
+from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 
-VALID_CC = {"fr", "de", "ch", "li", "at", "it", "hu"}
+VALID_CC = {"fr", "de", "ch", "li", "at", "it", "hu", "tr"}
 VALID_LIFT_KIND = {"lift", "snow", "boat"}
 VALID_WALK_KIND = {"walk", "xfer"}
 VALID_SEG_KIND = {"car", "rail", "metro", "bus", "xfer"}
 KEY_LIFT_KEYWORDS = (
-    "hungerburg",
-    "seegruben",
-    "hafelekar",
-    "nordkette",
     "sass pordoi",
     "salzbergbahn",
     "dachstein",
@@ -34,6 +31,10 @@ KEY_LIFT_KEYWORDS = (
 DRONE_RE = re.compile(r"дрон|drone|mavic|квадрокоптер|бпла", re.IGNORECASE)
 CURRENCY_NOTE_RE = re.compile(
     r"валют|обмен\s+валют|курс\s+валют|форинт|наличн[^\n\"']{0,40}франк|франк[^\n\"']{0,40}наличн",
+    re.IGNORECASE,
+)
+ISTANBUL_RELIC_RE = re.compile(
+    r"без\s+алкоголя|алкогол\w*\s+запрет|запрет\s+подъём|не\s+более\s+100\s*м|<\s*100\s*м",
     re.IGNORECASE,
 )
 
@@ -80,14 +81,14 @@ REQUIRED_FONTS = (
     "fonts/onest-latin-ext.woff2",
     "fonts/onest-latin.woff2",
 )
-DATA_FILES = (
+TRIP_DATA_FILES = (
     "itinerary.json",
     "routes.json",
     "places-extra.json",
     "viewpoints.json",
     "guide.json",
-    "basemap.json",
 )
+DATA_FILES = TRIP_DATA_FILES + ("basemap.json",)
 
 
 class Validator:
@@ -135,6 +136,21 @@ def in_europe_bbox(pt: Any) -> bool:
     if not (math.isfinite(lat) and math.isfinite(lng)):
         return False
     return 41.0 <= lat <= 52.0 and -2.0 <= lng <= 24.0
+
+
+def in_trip_bbox(pt: Any, trip_id: str) -> bool:
+    if trip_id == "eurotour":
+        return in_europe_bbox(pt)
+    if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+        return False
+    lat, lng = pt[0], pt[1]
+    if not (isinstance(lat, (int, float)) and isinstance(lng, (int, float))):
+        return False
+    if not (math.isfinite(lat) and math.isfinite(lng)):
+        return False
+    if trip_id == "istanbul":
+        return 40.4 <= lat <= 41.6 and 28.2 <= lng <= 29.8
+    return 30.0 <= lat <= 60.0 and -10.0 <= lng <= 55.0
 
 
 def decode_poly5(encoded: str) -> list[list[float]]:
@@ -771,8 +787,9 @@ def validate_section_a(v: Validator) -> None:
     shell_entries: list[str] = []
     if v.check(sm is not None, "A: Could not locate const SHELL = [...] in sw.js"):
         shell_entries = re.findall(r"""['"]([^'"]+)['"]""", sm.group(1))
-        v.check(len(shell_entries) >= 35, f"A: sw.js SHELL expected >= 35 entries, got {len(shell_entries)}")
+        v.check(len(shell_entries) >= 40, f"A: sw.js SHELL expected >= 40 entries, got {len(shell_entries)}")
         v.check(len(shell_entries) == len(set(shell_entries)), "A: Duplicate entries in sw.js SHELL")
+        v.check("./data/trips.json" in shell_entries, "A: sw.js SHELL missing './data/trips.json'")
         for entry in shell_entries:
             v.check(entry.startswith("./"), f"A: sw.js SHELL entry must be relative './': {entry!r}")
             if entry != "./":
@@ -856,6 +873,42 @@ def validate_section_a(v: Validator) -> None:
         for dead in ("--c-rs", "--c-ba", "--c-me"):
             v.check(dead not in css_all, f"A: css/*.css still contains legacy Balkan token {dead}")
         v.check(not re.search(r"\.cdot\b", css_all), "A: css/*.css still contains dead .cdot selector")
+
+        tokens_css = css_dir / "tokens.css"
+        if v.check(tokens_css.is_file(), "A: Missing css/tokens.css"):
+            tok_rules = iter_css_rule_blocks(strip_css_comments(tokens_css.read_text(encoding="utf-8")))
+            root_bodies = [body for sel, body in tok_rules if re.search(r"(?:^|,)\s*:root\s*(?:$|,)", sel)]
+            dark_bodies = [
+                body
+                for sel, body in tok_rules
+                if re.search(r"""(?:^|,)\s*html\[data-theme=["']?dark["']?\]\s*(?:$|,)""", sel)
+            ]
+            root_text = "\n".join(root_bodies)
+            dark_text = "\n".join(dark_bodies)
+            for cc in sorted(VALID_CC):
+                tok_pat = rf"--c-{re.escape(cc)}\s*:"
+                v.check(bool(re.search(tok_pat, root_text)), f"A: css/tokens.css :root missing light token --c-{cc}")
+                v.check(
+                    bool(re.search(tok_pat, dark_text)),
+                    f"A: css/tokens.css html[data-theme=dark] missing dark token --c-{cc}",
+                )
+                light_ctry = any(
+                    re.search(rf"""html\[data-ctry=["']?{re.escape(cc)}["']?\]""", sel)
+                    and "data-theme" not in sel
+                    for sel, _ in tok_rules
+                )
+                dark_ctry = any(
+                    re.search(
+                        rf"""html\[data-theme=["']?dark["']?\]\[data-ctry=["']?{re.escape(cc)}["']?\]""",
+                        sel,
+                    )
+                    for sel, _ in tok_rules
+                )
+                v.check(light_ctry, f"A: css/tokens.css missing light theme block html[data-ctry={cc}]")
+                v.check(
+                    dark_ctry,
+                    f"A: css/tokens.css missing dark theme block html[data-theme=dark][data-ctry={cc}]",
+                )
 
     # 4. Binary fonts & vendored Leaflet hygiene
     for rel_font in REQUIRED_FONTS:
@@ -1119,26 +1172,185 @@ def validate_section_b(v: Validator) -> None:
 # ---------------------------------------------------------------------------
 
 
-def load_json_files(v: Validator) -> dict[str, Any]:
+def load_trip_json_files(v: Validator, data_dir: Path, trip_id: str) -> dict[str, Any]:
     loaded: dict[str, Any] = {}
-    data_dir = ROOT / "data"
-    if not v.check(data_dir.is_dir(), "C: Missing data/ directory"):
+    rel_dir = data_dir.relative_to(ROOT).as_posix()
+    if not v.check(data_dir.is_dir(), f"C[{trip_id}]: Missing trip data directory {rel_dir}/"):
         return loaded
-    for fname in DATA_FILES:
+    for fname in TRIP_DATA_FILES:
         fp = data_dir / fname
-        if not v.check(fp.is_file(), f"C: Missing data/{fname}"):
+        if not v.check(fp.is_file(), f"C[{trip_id}]: Missing {rel_dir}/{fname}"):
             continue
         try:
             loaded[fname] = json.loads(fp.read_text(encoding="utf-8"))
-            v.check(True, f"C: Parsed data/{fname}")
+            v.check(True, f"C[{trip_id}]: Parsed {rel_dir}/{fname}")
         except json.JSONDecodeError as exc:
-            v.fail(f"C: Invalid JSON in data/{fname}: {exc}")
+            v.fail(f"C[{trip_id}]: Invalid JSON in {rel_dir}/{fname}: {exc}")
     return loaded
 
 
+def validate_trips_registry(v: Validator) -> list[tuple[dict[str, Any], Path]]:
+    """Validate data/trips.json and return list of (trip_dict, resolved_data_dir)."""
+    trips_path = ROOT / "data" / "trips.json"
+    if not v.check(trips_path.is_file(), "C: Missing data/trips.json"):
+        return []
+    raw_txt = trips_path.read_text(encoding="utf-8")
+    v.check(
+        not DRONE_RE.findall(raw_txt),
+        f"D[G6]: data/trips.json contains forbidden drone mention(s): {DRONE_RE.findall(raw_txt)[:5]}",
+    )
+    v.check(
+        not CURRENCY_NOTE_RE.findall(raw_txt),
+        f"D[G6]: data/trips.json contains forbidden currency-note mention(s): {CURRENCY_NOTE_RE.findall(raw_txt)[:5]}",
+    )
+    try:
+        reg = json.loads(raw_txt)
+        v.check(True, "C: Parsed data/trips.json")
+    except json.JSONDecodeError as exc:
+        v.fail(f"C: Invalid JSON in data/trips.json: {exc}")
+        return []
+
+    if not v.check(isinstance(reg, dict), "C: data/trips.json root must be an object"):
+        return []
+    v.check(reg.get("version") == 1, f"C: data/trips.json version expected 1, got {reg.get('version')!r}")
+    trips = reg.get("trips")
+    if not v.check(isinstance(trips, list) and len(trips) >= 1, "C: data/trips.json 'trips' must be a non-empty list"):
+        return []
+
+    seen_ids: set[str] = set()
+    valid_trips: list[tuple[dict[str, Any], Path]] = []
+    root_res = ROOT.resolve()
+
+    for ti, trip in enumerate(trips):
+        if not v.check(isinstance(trip, dict), f"C: trips[{ti}] must be an object"):
+            continue
+        tid = trip.get("id")
+        ok_id = isinstance(tid, str) and bool(tid.strip()) and tid not in seen_ids
+        v.check(ok_id, f"C: trips[{ti}] missing or duplicate id: {tid!r}")
+        if isinstance(tid, str) and tid.strip():
+            seen_ids.add(tid)
+        tag = tid if isinstance(tid, str) and tid.strip() else f"#{ti}"
+
+        for str_key in ("titleLong", "titleShort", "titleMin", "dates", "docTitle", "tz", "chkKey", "offKey", "wxKey"):
+            val = trip.get(str_key)
+            v.check(
+                isinstance(val, str) and bool(val.strip()),
+                f"C[trips.{tag}]: missing/empty string field {str_key!r}",
+            )
+        v.check(trip.get("cc") in VALID_CC, f"C[trips.{tag}]: invalid cc {trip.get('cc')!r}")
+        tz_off = trip.get("tzOffset")
+        v.check(
+            isinstance(tz_off, (int, float)) and not isinstance(tz_off, bool) and -12 <= tz_off <= 14,
+            f"C[trips.{tag}]: invalid tzOffset {tz_off!r}",
+        )
+        off_mb = trip.get("offEstMb")
+        v.check(
+            isinstance(off_mb, (int, float)) and not isinstance(off_mb, bool) and off_mb > 0,
+            f"C[trips.{tag}]: invalid offEstMb {off_mb!r}",
+        )
+        v.check(isinstance(trip.get("singleBase"), bool), f"C[trips.{tag}]: singleBase must be boolean")
+
+        # Validate startIso < endIso (ISO-8601 with timezone offset)
+        s_iso = trip.get("startIso")
+        e_iso = trip.get("endIso")
+        dt_s = dt_e = None
+        if v.check(isinstance(s_iso, str) and bool(s_iso), f"C[trips.{tag}]: missing startIso"):
+            try:
+                dt_s = datetime.fromisoformat(s_iso)
+                v.check(dt_s.tzinfo is not None, f"C[trips.{tag}]: startIso must include timezone offset: {s_iso!r}")
+            except ValueError as exc:
+                v.fail(f"C[trips.{tag}]: invalid startIso {s_iso!r}: {exc}")
+        if v.check(isinstance(e_iso, str) and bool(e_iso), f"C[trips.{tag}]: missing endIso"):
+            try:
+                dt_e = datetime.fromisoformat(e_iso)
+                v.check(dt_e.tzinfo is not None, f"C[trips.{tag}]: endIso must include timezone offset: {e_iso!r}")
+            except ValueError as exc:
+                v.fail(f"C[trips.{tag}]: invalid endIso {e_iso!r}: {exc}")
+        if dt_s is not None and dt_e is not None and dt_s.tzinfo is not None and dt_e.tzinfo is not None:
+            v.check(
+                dt_s < dt_e,
+                f"C[trips.{tag}]: startIso ({s_iso}) must be strictly earlier than endIso ({e_iso})",
+            )
+
+        # Validate overview object
+        ov = trip.get("overview")
+        if v.check(isinstance(ov, dict), f"C[trips.{tag}]: missing overview object"):
+            for ov_key in ("title", "statsSub", "inTitle", "inDate", "inSub", "outTitle", "outDate", "outSub"):
+                oval = ov.get(ov_key)
+                v.check(
+                    isinstance(oval, str) and bool(oval.strip()),
+                    f"C[trips.{tag}]: overview missing/empty string {ov_key!r}",
+                )
+            ov_cc = ov.get("countries")
+            v.check(
+                isinstance(ov_cc, list) and len(ov_cc) > 0 and all(c in VALID_CC for c in ov_cc),
+                f"C[trips.{tag}]: overview.countries invalid: {ov_cc!r}",
+            )
+            ov_nights = ov.get("nights")
+            v.check(
+                isinstance(ov_nights, int) and not isinstance(ov_nights, bool) and ov_nights > 0,
+                f"C[trips.{tag}]: overview.nights must be positive int, got {ov_nights!r}",
+            )
+
+        # Validate dataDir and presence of all 5 trip JSON files
+        dd_raw = trip.get("dataDir")
+        if v.check(
+            isinstance(dd_raw, str) and dd_raw.startswith("./"),
+            f"C[trips.{tag}]: dataDir must be relative './...': {dd_raw!r}",
+        ):
+            dd_path = (ROOT / dd_raw[2:]).resolve()
+            in_root = dd_path == root_res or root_res in dd_path.parents
+            if v.check(in_root and dd_path.is_dir(), f"C[trips.{tag}]: dataDir directory missing: {dd_raw!r}"):
+                for fname in TRIP_DATA_FILES:
+                    v.check(
+                        (dd_path / fname).is_file(),
+                        f"C[trips.{tag}]: dataDir {dd_raw!r} missing required file {fname}",
+                    )
+                valid_trips.append((trip, dd_path))
+
+    v.check("eurotour" in seen_ids, "C: data/trips.json must include 'eurotour' trip")
+    v.check("istanbul" in seen_ids, "C: data/trips.json must include 'istanbul' trip")
+    return valid_trips
+
+
 def validate_sections_c_and_d(v: Validator) -> None:
-    data = load_json_files(v)
-    if len(data) < len(DATA_FILES):
+    # Shared offline basemap.json
+    bm_path = ROOT / "data" / "basemap.json"
+    if v.check(bm_path.is_file(), "C: Missing data/basemap.json"):
+        bm_raw = bm_path.read_text(encoding="utf-8")
+        v.check(
+            not DRONE_RE.findall(bm_raw),
+            f"D[G6]: data/basemap.json contains forbidden drone mention(s): {DRONE_RE.findall(bm_raw)[:5]}",
+        )
+        try:
+            basemap = json.loads(bm_raw)
+            v.check(True, "C: Parsed data/basemap.json")
+            for req_key in ("land", "lakes", "rivers"):
+                v.check(
+                    isinstance(basemap.get(req_key), list) and len(basemap[req_key]) > 0,
+                    f"C: basemap.json missing/empty list {req_key!r}",
+                )
+        except json.JSONDecodeError as exc:
+            v.fail(f"C: Invalid JSON in data/basemap.json: {exc}")
+
+    # Registry + full validation of every trip bundle
+    trips = validate_trips_registry(v)
+    for trip, data_dir in trips:
+        validate_trip_bundle(v, trip, data_dir)
+
+
+def validate_trip_bundle(v: Validator, trip: dict[str, Any], data_dir: Path) -> None:
+    trip_id = str(trip.get("id", "unknown"))
+    is_eurotour = trip_id == "eurotour"
+    is_istanbul = trip_id == "istanbul"
+    is_single = bool(trip.get("singleBase"))
+    rel_dir = data_dir.relative_to(ROOT).as_posix()
+
+    def in_bbox(pt: Any) -> bool:
+        return in_trip_bbox(pt, trip_id)
+
+    data = load_trip_json_files(v, data_dir, trip_id)
+    if len(data) < len(TRIP_DATA_FILES):
         return
 
     itin = data["itinerary.json"]
@@ -1146,44 +1358,78 @@ def validate_sections_c_and_d(v: Validator) -> None:
     extra = data["places-extra.json"]
     vp_doc = data["viewpoints.json"]
     guide = data["guide.json"]
-    basemap = data["basemap.json"]
 
     # --- C1. itinerary.json ---
     for req_key in ("B", "DAYPLAN", "NAME", "PARK", "PLACE_CC", "MVD", "TRN_DAY", "L_END", "AIR_IN", "AIR_OUT"):
-        v.check(req_key in itin, f"C: itinerary.json missing key {req_key!r}")
+        v.check(req_key in itin, f"C[{trip_id}]: itinerary.json missing key {req_key!r}")
     if "B" not in itin or "DAYPLAN" not in itin:
         return
 
     bases: list[dict[str, Any]] = itin["B"]
     dayplan: dict[str, dict[str, Any]] = itin["DAYPLAN"]
 
-    v.check(isinstance(bases, list) and len(bases) == 9, f"C: Expected 9 bases in B, got {len(bases)}")
-    v.check(isinstance(dayplan, dict) and len(dayplan) == 20, f"C: Expected 20 days in DAYPLAN, got {len(dayplan)}")
+    v.check(isinstance(bases, list) and len(bases) >= 1, f"C[{trip_id}]: B must be a non-empty list")
+    v.check(isinstance(dayplan, dict) and len(dayplan) >= 1, f"C[{trip_id}]: DAYPLAN must be a non-empty object")
+    if is_single:
+        v.check(len(bases) == 1, f"C[{trip_id}]: singleBase=true trip must have 1 base in B, got {len(bases)}")
+    else:
+        v.check(len(bases) >= 2, f"C[{trip_id}]: multi-base trip must have >= 2 bases in B, got {len(bases)}")
+
+    if is_eurotour:
+        v.check(len(bases) == 8, f"C[{trip_id}]: Expected 8 bases in B, got {len(bases)}")
+        v.check(len(dayplan) == 20, f"C[{trip_id}]: Expected 20 days in DAYPLAN, got {len(dayplan)}")
+    elif is_istanbul:
+        v.check(len(bases) == 1, f"C[{trip_id}]: Expected 1 base in B, got {len(bases)}")
+        v.check(len(dayplan) == 5, f"C[{trip_id}]: Expected 5 days in DAYPLAN, got {len(dayplan)}")
+
+    # Verify overview.nights and B[].days coverage
+    total_ni = sum(int(b.get("ni", 0)) for b in bases)
+    ov_nights = (trip.get("overview") or {}).get("nights")
+    if isinstance(ov_nights, int):
+        v.check(
+            total_ni == ov_nights,
+            f"C[{trip_id}]: sum(B[].ni)={total_ni} != trips.json overview.nights={ov_nights}",
+        )
+    base_days: list[str] = []
+    for bi, b in enumerate(bases):
+        for dy in b.get("days", []):
+            dk = dy.get("d")
+            base_days.append(dk)
+            v.check(dk in dayplan, f"C[{trip_id}]: B[{bi}].days entry {dk!r} missing from DAYPLAN")
+    v.check(
+        len(base_days) == len(dayplan),
+        f"C[{trip_id}]: total B[].days count ({len(base_days)}) != DAYPLAN count ({len(dayplan)})",
+    )
 
     all_places: set[str] = set()
     place_coords: dict[str, list[float]] = {}
     for bi, b in enumerate(bases):
-        v.check(in_europe_bbox(b.get("ll")), f"C: B[{bi}] ({b.get('n')}) ll out of Europe bbox: {b.get('ll')}")
-        v.check(b.get("cc") in VALID_CC, f"C: B[{bi}] ({b.get('n')}) invalid cc: {b.get('cc')!r}")
+        v.check(in_bbox(b.get("ll")), f"C[{trip_id}]: B[{bi}] ({b.get('n')}) ll out of bbox: {b.get('ll')}")
+        v.check(b.get("cc") in VALID_CC, f"C[{trip_id}]: B[{bi}] ({b.get('n')}) invalid cc: {b.get('cc')!r}")
         for kind in ("pl", "en"):
             for item in b.get(kind, []):
-                if not v.check(isinstance(item, list) and len(item) >= 3, f"C: B[{bi}].{kind} malformed entry: {item!r}"):
+                if not v.check(isinstance(item, list) and len(item) >= 3, f"C[{trip_id}]: B[{bi}].{kind} malformed entry: {item!r}"):
                     continue
                 pname, pll = item[0], [item[1], item[2]]
                 all_places.add(pname)
                 place_coords[pname] = pll
-                v.check(in_europe_bbox(pll), f"C: Place {pname!r} ll out of Europe bbox: {pll}")
+                v.check(in_bbox(pll), f"C[{trip_id}]: Place {pname!r} ll out of bbox: {pll}")
 
-    v.check(len(all_places) == 162, f"C: Expected 162 unique places in B, got {len(all_places)}")
+    if is_eurotour:
+        v.check(len(all_places) == 172, f"C[{trip_id}]: Expected 172 unique places in B, got {len(all_places)}")
+    elif is_istanbul:
+        v.check(len(all_places) == 37, f"C[{trip_id}]: Expected 37 unique places in B, got {len(all_places)}")
+    else:
+        v.check(len(all_places) > 0, f"C[{trip_id}]: Expected > 0 places in B")
 
     # PLACE_CC check
     place_cc: dict[str, str] = itin.get("PLACE_CC", {})
     missing_cc = sorted(all_places - set(place_cc.keys()))
     orphan_cc = sorted(set(place_cc.keys()) - all_places)
-    v.check(not missing_cc, f"C: PLACE_CC missing {len(missing_cc)} places: {missing_cc[:5]}")
-    v.check(not orphan_cc, f"C: PLACE_CC has {len(orphan_cc)} orphan keys: {orphan_cc[:5]}")
+    v.check(not missing_cc, f"C[{trip_id}]: PLACE_CC missing {len(missing_cc)} places: {missing_cc[:5]}")
+    v.check(not orphan_cc, f"C[{trip_id}]: PLACE_CC has {len(orphan_cc)} orphan keys: {orphan_cc[:5]}")
     bad_cc = [(k, c) for k, c in place_cc.items() if c not in VALID_CC]
-    v.check(not bad_cc, f"C: PLACE_CC invalid ISO2 codes: {bad_cc[:5]}")
+    v.check(not bad_cc, f"C[{trip_id}]: PLACE_CC invalid ISO2 codes: {bad_cc[:5]}")
 
     # DAYPLAN stop resolution
     unresolved_stops: list[tuple[str, str]] = []
@@ -1198,33 +1444,41 @@ def validate_sections_c_and_d(v: Validator) -> None:
                 name = raw_stop[1:] if raw_stop.startswith("~") else raw_stop
                 if name not in all_places:
                     unresolved_stops.append((d, raw_stop))
-    v.check(not unresolved_stops, f"C: Unresolved DAYPLAN stops ({len(unresolved_stops)}): {unresolved_stops[:8]}")
+    v.check(not unresolved_stops, f"C[{trip_id}]: Unresolved DAYPLAN stops ({len(unresolved_stops)}): {unresolved_stops[:8]}")
 
     # AIR_IN / AIR_OUT / MVD / L_END
-    v.check(in_europe_bbox(itin.get("AIR_IN")), f"C: AIR_IN out of Europe bbox: {itin.get('AIR_IN')}")
-    v.check(in_europe_bbox(itin.get("AIR_OUT")), f"C: AIR_OUT out of Europe bbox: {itin.get('AIR_OUT')}")
+    v.check(in_bbox(itin.get("AIR_IN")), f"C[{trip_id}]: AIR_IN out of bbox: {itin.get('AIR_IN')}")
+    v.check(in_bbox(itin.get("AIR_OUT")), f"C[{trip_id}]: AIR_OUT out of bbox: {itin.get('AIR_OUT')}")
 
     mvd = itin.get("MVD", [])
     expected_mvd = [b["days"][0]["d"] for b in bases[1:]]
-    v.check(list(mvd) == expected_mvd, f"C: MVD {mvd} does not match B[1..8].days[0] {expected_mvd}")
+    v.check(list(mvd) == expected_mvd, f"C[{trip_id}]: MVD {mvd} does not match B[1..].days[0] {expected_mvd}")
 
     l_end = itin.get("L_END", {})
     l_end_leg = l_end.get("leg", {}) if isinstance(l_end, dict) else {}
-    v.check(
-        l_end_leg.get("bus") == 1 and not l_end_leg.get("trn"),
-        f"D: L_END.leg must have bus=1 and trn=0 (8.02 is bus, not train), got {l_end_leg!r}",
-    )
+    if is_eurotour:
+        v.check(
+            l_end_leg.get("bus") == 1 and not l_end_leg.get("trn"),
+            f"D[{trip_id}]: L_END.leg must have bus=1 and trn=0 (8.02 is bus, not train), got {l_end_leg!r}",
+        )
 
     # --- C2. places-extra.json & referential integrity ---
     for req_key in ("DESC", "PRICE", "MAPS_URL", "SITE", "SITE_LABEL", "TICKET", "PARK_INFO", "PARK_DATA", "MENU"):
-        v.check(req_key in extra, f"C: places-extra.json missing key {req_key!r}")
+        v.check(req_key in extra, f"C[{trip_id}]: places-extra.json missing key {req_key!r}")
 
     for full_tbl_name in ("DESC", "PRICE", "MAPS_URL"):
         tbl = extra.get(full_tbl_name, {})
         missing = sorted(all_places - set(tbl.keys()))
         orphans = sorted(set(tbl.keys()) - all_places)
-        v.check(not missing, f"C: {full_tbl_name} missing {len(missing)} places: {missing[:5]}")
-        v.check(not orphans, f"C: {full_tbl_name} has {len(orphans)} orphan keys: {orphans[:5]}")
+        v.check(not missing, f"C[{trip_id}]: {full_tbl_name} missing {len(missing)} places: {missing[:5]}")
+        v.check(not orphans, f"C[{trip_id}]: {full_tbl_name} has {len(orphans)} orphan keys: {orphans[:5]}")
+
+    bad_desc = [
+        k
+        for k, val in extra.get("DESC", {}).items()
+        if not (isinstance(val, list) and len(val) == 3 and all(isinstance(x, str) and bool(x.strip()) for x in val))
+    ]
+    v.check(not bad_desc, f"C[{trip_id}]: DESC entries must be 3 non-empty strings, invalid: {bad_desc[:5]}")
 
     orphan_tables = [
         ("NAME", itin.get("NAME", {})),
@@ -1238,47 +1492,56 @@ def validate_sections_c_and_d(v: Validator) -> None:
     ]
     for tname, tbl in orphan_tables:
         orphans = sorted(set(tbl.keys()) - all_places)
-        v.check(not orphans, f"C: {tname} has {len(orphans)} orphan keys: {orphans[:5]}")
+        v.check(not orphans, f"C[{trip_id}]: {tname} has {len(orphans)} orphan keys: {orphans[:5]}")
 
     # --- C3. viewpoints.json ---
     vps = vp_doc.get("VIEWPOINTS")
-    if v.check(isinstance(vps, dict), "C: viewpoints.json missing VIEWPOINTS object"):
-        v.check(len(vps) == 12, f"C: Expected 12 car days in VIEWPOINTS, got {len(vps)}")
+    if v.check(isinstance(vps, dict), f"C[{trip_id}]: viewpoints.json missing VIEWPOINTS object"):
+        if is_eurotour:
+            v.check(len(vps) == 11, f"C[{trip_id}]: Expected 11 car days in VIEWPOINTS, got {len(vps)}")
+        elif is_istanbul:
+            v.check(len(vps) == 5, f"C[{trip_id}]: Expected 5 days in VIEWPOINTS, got {len(vps)}")
         vp_total = 0
         vp_ids: set[str] = set()
         for d, items in vps.items():
-            v.check(d in dayplan, f"C: VIEWPOINTS day {d!r} not in DAYPLAN")
+            v.check(d in dayplan, f"C[{trip_id}]: VIEWPOINTS day {d!r} not in DAYPLAN")
             for item in items:
                 vp_total += 1
                 vid = item.get("id")
-                v.check(bool(vid) and vid not in vp_ids, f"C: VIEWPOINTS duplicate/missing id: {vid!r}")
+                v.check(bool(vid) and vid not in vp_ids, f"C[{trip_id}]: VIEWPOINTS duplicate/missing id: {vid!r}")
                 if vid:
                     vp_ids.add(vid)
-                v.check(in_europe_bbox(item.get("ll")), f"C: VIEWPOINTS {vid} ll out of Europe bbox: {item.get('ll')}")
-                v.check(item.get("cc") in VALID_CC, f"C: VIEWPOINTS {vid} invalid cc: {item.get('cc')!r}")
+                v.check(item.get("t") in ("quick", "opt"), f"C[{trip_id}]: VIEWPOINTS {vid} invalid t: {item.get('t')!r}")
+                v.check(in_bbox(item.get("ll")), f"C[{trip_id}]: VIEWPOINTS {vid} ll out of bbox: {item.get('ll')}")
+                v.check(item.get("cc") in VALID_CC, f"C[{trip_id}]: VIEWPOINTS {vid} invalid cc: {item.get('cc')!r}")
                 v.check(
                     "drn" not in item and "drn_t" not in item,
-                    f"D[G6]: VIEWPOINTS[{d}] ({vid}) must NOT contain drn/drn_t keys",
+                    f"D[G6][{trip_id}]: VIEWPOINTS[{d}] ({vid}) must NOT contain drn/drn_t keys",
                 )
-        v.check(vp_total == 52, f"C: Expected 52 viewpoints total, got {vp_total}")
+        if is_eurotour:
+            v.check(vp_total == 49, f"C[{trip_id}]: Expected 49 viewpoints total, got {vp_total}")
+        elif is_istanbul:
+            v.check(vp_total == 18, f"C[{trip_id}]: Expected 18 viewpoints total, got {vp_total}")
+        else:
+            v.check(vp_total > 0, f"C[{trip_id}]: Expected > 0 viewpoints")
 
-    # --- C4. guide.json & basemap.json ---
+    # --- C4. guide.json ---
     for req_key in ("BORDER", "HNOTE", "AM_MAP", "TM_MAP", "BK", "CHECKLIST", "GUIDE_SECS"):
-        v.check(req_key in guide and bool(guide[req_key]), f"C: guide.json missing/empty key {req_key!r}")
-    for req_key in ("land", "lakes", "rivers"):
-        v.check(
-            isinstance(basemap.get(req_key), list) and len(basemap[req_key]) > 0,
-            f"C: basemap.json missing/empty list {req_key!r}",
-        )
+        v.check(req_key in guide and bool(guide[req_key]), f"C[{trip_id}]: guide.json missing/empty key {req_key!r}")
+    chk_ids = [row[0] for row in guide.get("CHECKLIST", []) if isinstance(row, list) and len(row) >= 3]
+    v.check(
+        len(chk_ids) == len(guide.get("CHECKLIST", [])) and len(chk_ids) == len(set(chk_ids)),
+        f"C[{trip_id}]: guide.json CHECKLIST must have unique 3-element rows",
+    )
 
     # --- C5. routes.json schema, polylines, dedup & country splits ---
     for req_key in ("version", "encoding", "polylines", "routes", "dayr", "stripGrad", "walk", "lift", "legl", "xfer", "elev"):
-        v.check(req_key in routes_doc, f"C: routes.json missing key {req_key!r}")
+        v.check(req_key in routes_doc, f"C[{trip_id}]: routes.json missing key {req_key!r}")
     if not all(k in routes_doc for k in ("polylines", "routes", "dayr", "walk", "lift", "xfer", "elev")):
         return
 
-    v.check(routes_doc["version"] == 1, f"C: routes.json version expected 1, got {routes_doc['version']!r}")
-    v.check(routes_doc["encoding"] == "polyline5", f"C: routes.json encoding expected 'polyline5', got {routes_doc['encoding']!r}")
+    v.check(routes_doc["version"] == 1, f"C[{trip_id}]: routes.json version expected 1, got {routes_doc['version']!r}")
+    v.check(routes_doc["encoding"] == "polyline5", f"C[{trip_id}]: routes.json encoding expected 'polyline5', got {routes_doc['encoding']!r}")
 
     polylines: dict[str, str] = routes_doc["polylines"]
     routes_arr: list[dict[str, Any]] = routes_doc["routes"]
@@ -1290,11 +1553,15 @@ def validate_sections_c_and_d(v: Validator) -> None:
     xfer: dict[str, list[dict[str, Any]]] = routes_doc["xfer"]
     elev: dict[str, dict[str, Any]] = routes_doc["elev"]
 
-    v.check(len(routes_arr) == 9, f"C: Expected 9 routes in routes.json, got {len(routes_arr)}")
-    v.check(len(dayr) == 20, f"C: Expected 20 days in dayr, got {len(dayr)}")
-    v.check(len(strip_grad) == 20, f"C: Expected 20 days in stripGrad, got {len(strip_grad)}")
-    v.check(len(lifts) >= 18, f"C: Expected >= 18 lifts in routes.json (17 lifts + Königssee boat), got {len(lifts)}")
-    v.check(len(walks) >= 31, f"C: Expected >= 31 walks in routes.json (31 walks + xfer connectors), got {len(walks)}")
+    v.check(len(routes_arr) == len(bases), f"C[{trip_id}]: Expected {len(bases)} routes in routes.json, got {len(routes_arr)}")
+    v.check(len(dayr) == len(dayplan), f"C[{trip_id}]: Expected {len(dayplan)} days in dayr, got {len(dayr)}")
+    v.check(len(strip_grad) == len(dayplan), f"C[{trip_id}]: Expected {len(dayplan)} days in stripGrad, got {len(strip_grad)}")
+    if is_eurotour:
+        v.check(len(lifts) >= 15, f"C[{trip_id}]: Expected >= 15 lifts in routes.json (14 lifts + Königssee boat), got {len(lifts)}")
+        v.check(len(walks) >= 31, f"C[{trip_id}]: Expected >= 31 walks in routes.json (31 walks + xfer connectors), got {len(walks)}")
+    elif is_istanbul:
+        v.check(len(lifts) >= 7, f"C[{trip_id}]: Expected >= 7 lifts/ferries in routes.json, got {len(lifts)}")
+        v.check(len(walks) >= 17, f"C[{trip_id}]: Expected >= 17 walks in routes.json, got {len(walks)}")
 
     # Decode all polylines & verify zero duplicates
     decoded_polys: dict[str, list[list[float]]] = {}
@@ -1313,8 +1580,8 @@ def validate_sections_c_and_d(v: Validator) -> None:
             continue
         if not v.check(len(pts) >= 2, f"C: polylines[{ref!r}] has < 2 points ({len(pts)})"):
             continue
-        bad_pts = [pt for pt in pts if not in_europe_bbox(pt)]
-        v.check(not bad_pts, f"C: polylines[{ref!r}] has {len(bad_pts)} point(s) outside Europe bbox, e.g. {bad_pts[:2]}")
+        bad_pts = [pt for pt in pts if not in_bbox(pt)]
+        v.check(not bad_pts, f"C[{trip_id}]: polylines[{ref!r}] has {len(bad_pts)} point(s) outside bbox, e.g. {bad_pts[:2]}")
         geom_key = tuple((round(pt[0] * 1e5), round(pt[1] * 1e5)) for pt in pts)
         if geom_key in seen_geom:
             v.fail(f"C: Duplicate decoded polyline geometry in routes.json: {ref!r} duplicates {seen_geom[geom_key]!r}")
@@ -1367,7 +1634,7 @@ def validate_sections_c_and_d(v: Validator) -> None:
         check_seg_list(f"routes[{ri}]", r_obj.get("s"))
         for xi, xf_item in enumerate(r_obj.get("xf", [])):
             xf_ll = extract_xf_ll(xf_item)
-            v.check(in_europe_bbox(xf_ll), f"C: routes[{ri}].xf[{xi}] out of Europe bbox: {xf_item}")
+            v.check(in_bbox(xf_ll), f"C[{trip_id}]: routes[{ri}].xf[{xi}] out of bbox: {xf_item}")
             if isinstance(xf_item, dict):
                 v.check(
                     not xf_item.get("sh"),
@@ -1431,46 +1698,62 @@ def validate_sections_c_and_d(v: Validator) -> None:
         except ValueError as exc:
             v.fail(f"D: lift[{li}] invalid Polyline5: {exc}")
             continue
-        v.check(len(pts) >= 2, f"D: lift[{li}] polyline has < 2 points")
-        v.check(all(in_europe_bbox(pt) for pt in pts), f"D: lift[{li}] polyline point out of Europe bbox")
+        v.check(len(pts) >= 2, f"D[{trip_id}]: lift[{li}] polyline has < 2 points")
+        v.check(all(in_bbox(pt) for pt in pts), f"D[{trip_id}]: lift[{li}] polyline point out of bbox")
         if "mids" in lf and lf["mids"] is not None:
             mids = lf["mids"]
-            if v.check(isinstance(mids, list) and len(mids) > 0, f"D[G4]: lift[{li}] ({lf.get('n')}) mids must be a non-empty list"):
+            if v.check(isinstance(mids, list) and len(mids) > 0, f"D[G4][{trip_id}]: lift[{li}] ({lf.get('n')}) mids must be a non-empty list"):
                 for mi, mid in enumerate(mids):
                     ok_mid = (
                         isinstance(mid, list)
                         and len(mid) >= 2
-                        and in_europe_bbox([mid[0], mid[1]])
+                        and in_bbox([mid[0], mid[1]])
                     )
-                    v.check(ok_mid, f"D[G4]: lift[{li}].mids[{mi}] invalid/out-of-bbox entry: {mid!r}")
+                    v.check(ok_mid, f"D[G4][{trip_id}]: lift[{li}].mids[{mi}] invalid/out-of-bbox entry: {mid!r}")
                     if ok_mid:
                         if len(mid) >= 3:
                             v.check(
                                 isinstance(mid[2], str) and bool(mid[2].strip()),
-                                f"D[G4]: lift[{li}].mids[{mi}] name must be non-empty string: {mid!r}",
+                                f"D[G4][{trip_id}]: lift[{li}].mids[{mi}] name must be non-empty string: {mid!r}",
                             )
                         d_mid = pt_to_poly_m([mid[0], mid[1]], pts)
                         v.check(
                             d_mid <= 120.0,
-                            f"D[G4]: lift[{li}].mids[{mi}] ({mid[2] if len(mid) >= 3 else mi}) is {d_mid:.1f} m off lift polyline (limit <= 120 m)",
+                            f"D[G4][{trip_id}]: lift[{li}].mids[{mi}] ({mid[2] if len(mid) >= 3 else mi}) is {d_mid:.1f} m off lift polyline (limit <= 120 m)",
                         )
         if "p" in lf and lf["p"] is not None:
-            v.check(in_europe_bbox(lf["p"]), f"D: lift[{li}] parking p out of Europe bbox")
+            v.check(in_bbox(lf["p"]), f"D[{trip_id}]: lift[{li}] parking p out of bbox")
             dist_p = hv(lf["p"], pts[0])
             v.check(
                 dist_p <= 250.0,
-                f"D[G4]: lift[{li}] ({lf.get('n')}) parking p is {dist_p:.1f} m from Talstation c[0] (limit <= 250 m)",
+                f"D[G4][{trip_id}]: lift[{li}] ({lf.get('n')}) parking p is {dist_p:.1f} m from Talstation c[0] (limit <= 250 m)",
             )
         decoded_lifts.append((li, lf, pts))
 
-    v.check(
-        any(lf.get("d") == "30.01" and lf.get("kind") == "snow" for _, lf, _ in decoded_lifts),
-        "D[G4]: Missing kind='snow' lift entry on 30.01 (Tre Cime snowmobile)",
-    )
-    v.check(
-        any(lf.get("d") == "2.02" and lf.get("kind") == "boat" for _, lf, _ in decoded_lifts),
-        "D[G4]: Missing kind='boat' lift entry on 2.02 (Königssee boat)",
-    )
+    if is_eurotour:
+        v.check(
+            any(lf.get("d") == "30.01" and lf.get("kind") == "snow" for _, lf, _ in decoded_lifts),
+            "D[G4][eurotour]: Missing kind='snow' lift entry on 30.01 (Tre Cime snowmobile)",
+        )
+        v.check(
+            any(lf.get("d") == "2.02" and lf.get("kind") == "boat" for _, lf, _ in decoded_lifts),
+            "D[G4][eurotour]: Missing kind='boat' lift entry on 2.02 (Königssee boat)",
+        )
+    elif is_istanbul:
+        buyukada_ferries = [
+            lf for _, lf, _ in decoded_lifts if lf.get("d") == "17.01" and lf.get("kind") == "boat"
+        ]
+        v.check(
+            bool(buyukada_ferries) and len(buyukada_ferries[0].get("mids") or []) >= 4,
+            "D[G4][istanbul]: Missing 17.01 kind='boat' ferry with >= 4 mids (Kadıköy + Adalar)",
+        )
+        bosphorus_ferries = [
+            lf for _, lf, _ in decoded_lifts if lf.get("d") == "19.01" and lf.get("kind") == "boat"
+        ]
+        v.check(
+            len(bosphorus_ferries) >= 2,
+            f"D[G4][istanbul]: Expected >= 2 kind='boat' ferries on 19.01, got {len(bosphorus_ferries)}",
+        )
 
     # Decode walks and validate Walk Snap, kind & declared km accuracy (Guard 4)
     decoded_walks: list[tuple[int, dict[str, Any], list[list[float]]]] = []
@@ -1488,32 +1771,38 @@ def validate_sections_c_and_d(v: Validator) -> None:
         except ValueError as exc:
             v.fail(f"D: walk[{wi}] invalid Polyline5: {exc}")
             continue
-        v.check(len(pts) >= 2, f"D: walk[{wi}] polyline has < 2 points")
-        v.check(all(in_europe_bbox(pt) for pt in pts), f"D: walk[{wi}] polyline point out of Europe bbox")
+        v.check(len(pts) >= 2, f"D[{trip_id}]: walk[{wi}] polyline has < 2 points")
+        v.check(all(in_bbox(pt) for pt in pts), f"D[{trip_id}]: walk[{wi}] polyline point out of bbox")
         w_len_m = poly_length_m(pts)
-        v.check(w_len_m > 20.0, f"D: walk[{wi}] has near-zero length ({w_len_m:.1f} m)")
+        v.check(w_len_m > 20.0, f"D[{trip_id}]: walk[{wi}] has near-zero length ({w_len_m:.1f} m)")
         decl_km = wk.get("km")
         if isinstance(decl_km, (int, float)) and decl_km >= 0.3:
             poly_km = w_len_m / 1000.0
             rel_diff = abs(poly_km - decl_km) / decl_km
             v.check(
                 rel_diff <= 0.20,
-                f"D[G4]: walk[{wi}] (day {wk.get('d')}, {wk.get('t')}) polyline {poly_km:.2f} km differs from declared km={decl_km} by {rel_diff * 100:.1f}% (limit <= 20%)",
+                f"D[G4][{trip_id}]: walk[{wi}] (day {wk.get('d')}, {wk.get('t')}) polyline {poly_km:.2f} km differs from declared km={decl_km} by {rel_diff * 100:.1f}% (limit <= 20%)",
             )
         if "p" in wk and wk["p"] is not None:
-            v.check(in_europe_bbox(wk["p"]), f"D: walk[{wi}] parking p out of Europe bbox")
+            v.check(in_bbox(wk["p"]), f"D[{trip_id}]: walk[{wi}] parking p out of bbox")
             dist_p = hv(wk["p"], pts[0])
             v.check(
                 dist_p <= 80.0,
-                f"D: walk[{wi}] (day {wk.get('d')}) parking p is {dist_p:.1f} m from c[0] (limit <= 80 m)",
+                f"D[{trip_id}]: walk[{wi}] (day {wk.get('d')}) parking p is {dist_p:.1f} m from c[0] (limit <= 80 m)",
             )
         decoded_walks.append((wi, wk, pts))
 
     xfer_walk_count = sum(1 for _, wk, _ in decoded_walks if wk.get("kind") == "xfer")
-    v.check(
-        xfer_walk_count >= 5,
-        f"D[G4]: Expected >= 5 kind='xfer' transfer walk connectors in routes.json, got {xfer_walk_count}",
-    )
+    if is_eurotour:
+        v.check(
+            xfer_walk_count >= 5,
+            f"D[G4][{trip_id}]: Expected >= 5 kind='xfer' transfer walk connectors in routes.json, got {xfer_walk_count}",
+        )
+    elif is_istanbul:
+        v.check(
+            xfer_walk_count >= 4,
+            f"D[G4][{trip_id}]: Expected >= 4 kind='xfer' transfer walk connectors in routes.json, got {xfer_walk_count}",
+        )
 
     # Guard 4: When lift parking p is > 60 m from Talstation c[0], require a same-day walk/xfer connector linking the gap
     for li, lf, lpts in decoded_lifts:
@@ -1528,53 +1817,54 @@ def validate_sections_c_and_d(v: Validator) -> None:
             )
             v.check(
                 has_connector,
-                f"D[G4]: lift[{li}] ({lf.get('n')}, day {lf.get('d')}) parking p is {dist_p:.1f} m (> 60 m) from Talstation c[0] without a linking walk/xfer connector",
+                f"D[G4][{trip_id}]: lift[{li}] ({lf.get('n')}, day {lf.get('d')}) parking p is {dist_p:.1f} m (> 60 m) from Talstation c[0] without a linking walk/xfer connector",
             )
 
-    # Guard 4: 30.01 car route must pass within <= 150 m of Kronplatz 2000 parking/Talstation
-    kron_lifts = [
-        (li, lf, pts)
-        for li, lf, pts in decoded_lifts
-        if lf.get("d") == "30.01" and "kronplatz" in str(lf.get("n", "")).lower()
-    ]
-    if v.check(bool(kron_lifts), "D[G4]: Missing Kronplatz 2000 lift on 30.01"):
-        _, kron_lf, kron_pts = kron_lifts[0]
-        kron_targets = [kron_pts[0]] + ([kron_lf["p"]] if kron_lf.get("p") is not None else [])
-        s30_polys = [
-            decoded_polys[sg["ref"]]
-            for sg in dayr.get("30.01", {}).get("s", [])
-            if sg.get("ref") in decoded_polys
+    if is_eurotour:
+        # Guard 4: 30.01 car route must pass within <= 150 m of Kronplatz 2000 parking/Talstation
+        kron_lifts = [
+            (li, lf, pts)
+            for li, lf, pts in decoded_lifts
+            if lf.get("d") == "30.01" and "kronplatz" in str(lf.get("n", "")).lower()
         ]
-        min_kron_dist = min(
-            (pt_to_poly_m(tgt, spts) for tgt in kron_targets for spts in s30_polys),
-            default=999999.0,
-        )
-        v.check(
-            min_kron_dist <= 150.0,
-            f"D[G4]: 30.01 car route misses Kronplatz 2000 parking/Talstation by {min_kron_dist:.1f} m (limit <= 150 m)",
-        )
+        if v.check(bool(kron_lifts), "D[G4][eurotour]: Missing Kronplatz 2000 lift on 30.01"):
+            _, kron_lf, kron_pts = kron_lifts[0]
+            kron_targets = [kron_pts[0]] + ([kron_lf["p"]] if kron_lf.get("p") is not None else [])
+            s30_polys = [
+                decoded_polys[sg["ref"]]
+                for sg in dayr.get("30.01", {}).get("s", [])
+                if sg.get("ref") in decoded_polys
+            ]
+            min_kron_dist = min(
+                (pt_to_poly_m(tgt, spts) for tgt in kron_targets for spts in s30_polys),
+                default=999999.0,
+            )
+            v.check(
+                min_kron_dist <= 150.0,
+                f"D[G4][eurotour]: 30.01 car route misses Kronplatz 2000 parking/Talstation by {min_kron_dist:.1f} m (limit <= 150 m)",
+            )
 
-    # Guard 4: DAYPLAN['8.02'].mode == 'bus'
-    v.check(
-        dayplan.get("8.02", {}).get("mode") == "bus",
-        f"D[G4]: DAYPLAN['8.02'].mode must be 'bus', got {dayplan.get('8.02', {}).get('mode')!r}",
-    )
+        # Guard 4: DAYPLAN['8.02'].mode == 'bus'
+        v.check(
+            dayplan.get("8.02", {}).get("mode") == "bus",
+            f"D[G4][eurotour]: DAYPLAN['8.02'].mode must be 'bus', got {dayplan.get('8.02', {}).get('mode')!r}",
+        )
 
     # Validate legl & xfer coordinates/cc and Guard 3 (.xf must NOT have sh:1)
     for d, items in legl.items():
-        v.check(d in dayplan, f"C: legl day {d!r} not in DAYPLAN")
+        v.check(d in dayplan, f"C[{trip_id}]: legl day {d!r} not in DAYPLAN")
         for li, item in enumerate(items):
-            v.check(in_europe_bbox(item.get("ll")), f"C: legl[{d}][{li}] ll out of Europe bbox")
-            v.check(item.get("cc") in VALID_CC, f"C: legl[{d}][{li}] invalid cc {item.get('cc')!r}")
+            v.check(in_bbox(item.get("ll")), f"C[{trip_id}]: legl[{d}][{li}] ll out of bbox")
+            v.check(item.get("cc") in VALID_CC, f"C[{trip_id}]: legl[{d}][{li}] invalid cc {item.get('cc')!r}")
 
     for d, items in xfer.items():
-        v.check(d in dayplan, f"C: xfer day {d!r} not in DAYPLAN")
+        v.check(d in dayplan, f"C[{trip_id}]: xfer day {d!r} not in DAYPLAN")
         for xi, item in enumerate(items):
-            v.check(in_europe_bbox(item.get("ll")), f"C: xfer[{d}][{xi}] ll out of Europe bbox")
-            v.check(item.get("cc") in VALID_CC, f"C: xfer[{d}][{xi}] invalid cc {item.get('cc')!r}")
+            v.check(in_bbox(item.get("ll")), f"C[{trip_id}]: xfer[{d}][{xi}] ll out of bbox")
+            v.check(item.get("cc") in VALID_CC, f"C[{trip_id}]: xfer[{d}][{xi}] invalid cc {item.get('cc')!r}")
             v.check(
                 not item.get("sh"),
-                f"D[G3]: xfer[{d}][{xi}] ({item.get('n')}) must NOT have sh:1",
+                f"D[G3][{trip_id}]: xfer[{d}][{xi}] ({item.get('n')}) must NOT have sh:1",
             )
 
     # --- D1. Junction Symmetry & D2. XFER Endpoint Snap ---
@@ -1791,243 +2081,250 @@ def validate_sections_c_and_d(v: Validator) -> None:
                 f"D: B[{bi}].leg.t ({leg_min} min) disagrees with dayr[{d0}].min ({day_min} min, tol {tol_min:.1f})",
             )
 
-    # Also verify L_END agrees with dayr['8.02']
-    if "8.02" in dayr:
+    # Also verify L_END agrees with its departure day in dayr (e.g., 8.02 for Eurotour, 20.01 for Istanbul)
+    l_end_days = l_end.get("days") if isinstance(l_end, dict) else None
+    end_day = (
+        l_end_days[0].get("d")
+        if isinstance(l_end_days, list) and l_end_days and isinstance(l_end_days[0], dict)
+        else ("8.02" if is_eurotour else None)
+    )
+    if end_day and end_day in dayr:
         end_km = parse_leg_km(l_end_leg.get("k"))
         end_min = parse_leg_min(l_end_leg.get("t"))
-        if end_km is not None:
+        if end_km is not None and isinstance(dayr[end_day].get("km"), (int, float)):
             v.check(
-                abs(end_km - dayr["8.02"]["km"]) <= 2.0,
-                f"D: L_END.leg.k ({end_km}) disagrees with dayr['8.02'].km ({dayr['8.02']['km']})",
+                abs(end_km - dayr[end_day]["km"]) <= 2.0,
+                f"D[{trip_id}]: L_END.leg.k ({end_km}) disagrees with dayr[{end_day!r}].km ({dayr[end_day]['km']})",
             )
-        if end_min is not None:
+        if end_min is not None and isinstance(dayr[end_day].get("min"), (int, float)):
             v.check(
-                abs(end_min - dayr["8.02"]["min"]) <= 5.0,
-                f"D: L_END.leg.t ({end_min}) disagrees with dayr['8.02'].min ({dayr['8.02']['min']})",
+                abs(end_min - dayr[end_day]["min"]) <= 5.0,
+                f"D[{trip_id}]: L_END.leg.t ({end_min}) disagrees with dayr[{end_day!r}].min ({dayr[end_day]['min']})",
             )
 
     # --- D6. ELEV Sync ---
     for ek, ev in elev.items():
         v.check(
             isinstance(ev.get("h"), list) and len(ev["h"]) >= 2,
-            f"D: elev[{ek!r}] missing/short height profile h",
+            f"D[{trip_id}]: elev[{ek!r}] missing/short height profile h",
         )
         ref_day: str | None = None
         if ek in dayr:
             ref_day = ek
         else:
-            lm = re.fullmatch(r"L([1-8])", ek)
-            if lm:
+            lm = re.fullmatch(r"L(\d+)", ek)
+            if lm and 0 < int(lm.group(1)) < len(bases):
                 ref_day = bases[int(lm.group(1))]["days"][0]["d"]
         if ref_day is not None:
             dk = dayr[ref_day].get("km")
             ek_km = ev.get("km")
             v.check(
                 isinstance(ek_km, (int, float)),
-                f"D: elev[{ek!r}] missing numeric km field (expected ~{dk})",
+                f"D[{trip_id}]: elev[{ek!r}] missing numeric km field (expected ~{dk})",
             )
             if isinstance(ek_km, (int, float)) and isinstance(dk, (int, float)) and dk > 0:
                 tol = max(2.0, 0.05 * dk)
                 v.check(
                     abs(ek_km - dk) <= tol,
-                    f"D: elev[{ek!r}].km ({ek_km}) disagrees with dayr[{ref_day}].km ({dk}, tol {tol:.1f})",
+                    f"D[{trip_id}]: elev[{ek!r}].km ({ek_km}) disagrees with dayr[{ref_day}].km ({dk}, tol {tol:.1f})",
                 )
 
-    # --- D7. 23.01 Explicit Regression Guard ---
-    xf23 = xfer.get("23.01", [])
-    v.check(len(xf23) >= 5, f"D[23.01]: Expected >= 5 XFER hubs on 23.01, got {len(xf23)}")
-    expected_23_hubs = [
-        ("Grindelwald Terminal", ("grindelwald terminal",), (46.625, 8.018)),
-        ("Männlichen", ("männlichen", "mannlichen"), (46.6131, 7.9409)),
-        ("Wengen", ("венген", "wengen"), (46.6056, 7.9224)),
-        ("Lauterbrunnen", ("лаутербруннен", "lauterbrunnen"), (46.597, 7.908)),
-        ("Zweilütschinen", ("zweilütschinen", "zweilutschinen"), (46.633, 7.900)),
-    ]
-    for label, keywords, approx_ll in expected_23_hubs:
-        found = any(
-            any(kw in str(x.get("n", "")).lower() for kw in keywords)
-            or hv(x["ll"], approx_ll) < 350.0
-            for x in xf23
-        )
-        v.check(found, f"D[23.01]: Missing required XFER hub {label!r} in xfer['23.01']")
+    if is_eurotour:
+        # --- D7. 24.01 (shifted 23.01) Explicit Regression Guard ---
+        xf23 = xfer.get("24.01", [])
+        v.check(len(xf23) >= 5, f"D[24.01]: Expected >= 5 XFER hubs on 24.01, got {len(xf23)}")
+        expected_23_hubs = [
+            ("Grindelwald Terminal", ("grindelwald terminal",), (46.625, 8.018)),
+            ("Männlichen", ("männlichen", "mannlichen"), (46.6131, 7.9409)),
+            ("Wengen", ("венген", "wengen"), (46.6056, 7.9224)),
+            ("Lauterbrunnen", ("лаутербруннен", "lauterbrunnen"), (46.597, 7.908)),
+            ("Zweilütschinen", ("zweilütschinen", "zweilutschinen"), (46.633, 7.900)),
+        ]
+        for label, keywords, approx_ll in expected_23_hubs:
+            found = any(
+                any(kw in str(x.get("n", "")).lower() for kw in keywords)
+                or hv(x["ll"], approx_ll) < 350.0
+                for x in xf23
+            )
+            v.check(found, f"D[24.01]: Missing required XFER hub {label!r} in xfer['24.01']")
 
-    lifts_23 = [(li, lf, pts) for li, lf, pts in decoded_lifts if lf.get("d") == "23.01"]
-    first_lifts = [(li, lf, pts) for li, lf, pts in lifts_23 if "first" in str(lf.get("n", "")).lower()]
-    mann_gondolas = [
-        (li, lf, pts)
-        for li, lf, pts in lifts_23
-        if "männlichen" in str(lf.get("n", "")).lower()
-        and "венген" not in str(lf.get("n", "")).lower()
-        and "wengen" not in str(lf.get("n", "")).lower()
-    ]
-    mann_wengen = [
-        (li, lf, pts)
-        for li, lf, pts in lifts_23
-        if "männlichen" in str(lf.get("n", "")).lower()
-        and ("венген" in str(lf.get("n", "")).lower() or "wengen" in str(lf.get("n", "")).lower())
-    ]
+        lifts_23 = [(li, lf, pts) for li, lf, pts in decoded_lifts if lf.get("d") == "24.01"]
+        first_lifts = [(li, lf, pts) for li, lf, pts in lifts_23 if "first" in str(lf.get("n", "")).lower()]
+        mann_gondolas = [
+            (li, lf, pts)
+            for li, lf, pts in lifts_23
+            if "männlichen" in str(lf.get("n", "")).lower()
+            and "венген" not in str(lf.get("n", "")).lower()
+            and "wengen" not in str(lf.get("n", "")).lower()
+        ]
+        mann_wengen = [
+            (li, lf, pts)
+            for li, lf, pts in lifts_23
+            if "männlichen" in str(lf.get("n", "")).lower()
+            and ("венген" in str(lf.get("n", "")).lower() or "wengen" in str(lf.get("n", "")).lower())
+        ]
 
-    if v.check(bool(first_lifts), "D[G5]: Missing Grindelwald–First gondola on 23.01"):
-        _, lf0, pts0 = first_lifts[0]
-        v.check(
-            len(pts0) >= 5,
-            f"D[G5]: Grindelwald–First must have multi-vertex OSM geometry (>= 5 pts), got {len(pts0)}",
-        )
-        v.check(
-            isinstance(lf0.get("mids"), list) and len(lf0["mids"]) >= 2,
-            f"D[G5]: Grindelwald–First must declare >= 2 intermediate stations in mids (Bort, Schreckfeld), got {lf0.get('mids')!r}",
-        )
+        if v.check(bool(first_lifts), "D[G5]: Missing Grindelwald–First gondola on 24.01"):
+            _, lf0, pts0 = first_lifts[0]
+            v.check(
+                len(pts0) >= 5,
+                f"D[G5]: Grindelwald–First must have multi-vertex OSM geometry (>= 5 pts), got {len(pts0)}",
+            )
+            v.check(
+                isinstance(lf0.get("mids"), list) and len(lf0["mids"]) >= 2,
+                f"D[G5]: Grindelwald–First must declare >= 2 intermediate stations in mids (Bort, Schreckfeld), got {lf0.get('mids')!r}",
+            )
 
-    if v.check(bool(mann_gondolas), "D[23.01]: Missing Männlichenbahn gondola on 23.01"):
-        _, lf1, pts1 = mann_gondolas[0]
-        v.check(
-            lf1.get("ts") == 1 and lf1.get("te") == 1,
-            f"D[23.01]: Männlichenbahn ({lf1.get('n')}) must have ts=1, te=1 (got ts={lf1.get('ts')}, te={lf1.get('te')})",
-        )
-        v.check(
-            len(pts1) >= 5,
-            f"D[G5]: Männlichenbahn must have multi-vertex OSM geometry (>= 5 pts), got {len(pts1)}",
-        )
-        v.check(
-            isinstance(lf1.get("mids"), list) and len(lf1["mids"]) >= 1,
-            f"D[G5]: Männlichenbahn must declare >= 1 intermediate station in mids (Holenstein), got {lf1.get('mids')!r}",
-        )
+        if v.check(bool(mann_gondolas), "D[24.01]: Missing Männlichenbahn gondola on 24.01"):
+            _, lf1, pts1 = mann_gondolas[0]
+            v.check(
+                lf1.get("ts") == 1 and lf1.get("te") == 1,
+                f"D[24.01]: Männlichenbahn ({lf1.get('n')}) must have ts=1, te=1 (got ts={lf1.get('ts')}, te={lf1.get('te')})",
+            )
+            v.check(
+                len(pts1) >= 5,
+                f"D[G5]: Männlichenbahn must have multi-vertex OSM geometry (>= 5 pts), got {len(pts1)}",
+            )
+            v.check(
+                isinstance(lf1.get("mids"), list) and len(lf1["mids"]) >= 1,
+                f"D[G5]: Männlichenbahn must declare >= 1 intermediate station in mids (Holenstein), got {lf1.get('mids')!r}",
+            )
 
-    if v.check(bool(mann_wengen), "D[23.01]: Missing Männlichen–Wengen cableway on 23.01"):
-        _, lf2, _ = mann_wengen[0]
+        if v.check(bool(mann_wengen), "D[24.01]: Missing Männlichen–Wengen cableway on 24.01"):
+            _, lf2, _ = mann_wengen[0]
+            v.check(
+                lf2.get("ts") == 1
+                and lf2.get("te") == 1
+                and isinstance(lf2.get("dn"), (int, float))
+                and lf2["dn"] > 0,
+                f"D[24.01]: Männlichen–Wengen ({lf2.get('n')}) must have ts=1, te=1, dn>0 "
+                f"(got ts={lf2.get('ts')}, te={lf2.get('te')}, dn={lf2.get('dn')})",
+            )
+
+        s23 = [
+            (si, seg, decoded_polys[seg["ref"]])
+            for si, seg in enumerate(dayr.get("24.01", {}).get("s", []))
+            if seg.get("ref") in decoded_polys
+        ]
+        wab_segs = [
+            (si, seg, pts)
+            for si, seg, pts in s23
+            if hv(pts[0], OSM_WENGEN_BHF) <= 250.0 and hv(pts[-1], OSM_LAUTERBRUNNEN_BHF) <= 250.0
+        ]
         v.check(
-            lf2.get("ts") == 1
-            and lf2.get("te") == 1
-            and isinstance(lf2.get("dn"), (int, float))
-            and lf2["dn"] > 0,
-            f"D[23.01]: Männlichen–Wengen ({lf2.get('n')}) must have ts=1, te=1, dn>0 "
-            f"(got ts={lf2.get('ts')}, te={lf2.get('te')}, dn={lf2.get('dn')})",
+            bool(wab_segs) and wab_segs[0][1].get("ts") == 1 and wab_segs[0][1].get("te") == 1,
+            f"D[24.01]: Missing WAB train (Wengen Bhf -> Lauterbrunnen Bhf) with ts=1, te=1 in dayr['24.01'].s",
         )
-
-    s23 = [
-        (si, seg, decoded_polys[seg["ref"]])
-        for si, seg in enumerate(dayr.get("23.01", {}).get("s", []))
-        if seg.get("ref") in decoded_polys
-    ]
-    wab_segs = [
-        (si, seg, pts)
-        for si, seg, pts in s23
-        if hv(pts[0], OSM_WENGEN_BHF) <= 250.0 and hv(pts[-1], OSM_LAUTERBRUNNEN_BHF) <= 250.0
-    ]
-    v.check(
-        bool(wab_segs) and wab_segs[0][1].get("ts") == 1 and wab_segs[0][1].get("te") == 1,
-        f"D[23.01]: Missing WAB train (Wengen Bhf -> Lauterbrunnen Bhf) with ts=1, te=1 in dayr['23.01'].s",
-    )
-    outbound_term_segs = [
-        (si, seg, pts)
-        for si, seg, pts in s23
-        if min(hv(pts[-1], OSM_GRINDELWALD_TERMINAL_GONDOLA), hv(pts[-1], OSM_GRINDELWALD_TERMINAL_BOB)) <= 200.0
-        and pts[0][1] > 8.025
-    ]
-    v.check(
-        bool(outbound_term_segs) and any(seg.get("te") == 1 for _, seg, _ in outbound_term_segs),
-        "D[23.01]: Missing outbound segment ending at Grindelwald Terminal with te=1",
-    )
-
-    dp23_stops = dayplan.get("23.01", {}).get("s", [])
-    v.check(
-        "~Лаутербруннен и Штауббах" in dp23_stops and "Лаутербруннен и Штауббах" not in dp23_stops,
-        "D[23.01]: DAYPLAN['23.01'].s must prefix 'Лаутербруннен и Штауббах' with '~'",
-    )
-
-    # Regression guard for 22.01 Lörrach 175 -> 174 km consistency
-    for x in xfer.get("22.01", []):
+        outbound_term_segs = [
+            (si, seg, pts)
+            for si, seg, pts in s23
+            if min(hv(pts[-1], OSM_GRINDELWALD_TERMINAL_GONDOLA), hv(pts[-1], OSM_GRINDELWALD_TERMINAL_BOB)) <= 200.0
+            and pts[0][1] > 8.025
+        ]
         v.check(
-            "175 км" not in str(x.get("d", "")),
-            f"D[22.01]: xfer['22.01'] ({x.get('n')}) still contains stale '175 км': {x.get('d')!r}",
+            bool(outbound_term_segs) and any(seg.get("te") == 1 for _, seg, _ in outbound_term_segs),
+            "D[24.01]: Missing outbound segment ending at Grindelwald Terminal with te=1",
         )
 
-    # --- Guard 5: OSM Geometry & Anti-Coarsening Guard ---
-    # 5a. 22.01 S6 Wiesentalbahn: must pass near Riehen (<= 250 m), end at Lörrach-Stetten (<= 60 m), never S5 Weil am Rhein
-    s22_s6 = [
-        (si, seg, decoded_polys[seg["ref"]])
-        for si, seg in enumerate(dayr.get("22.01", {}).get("s", []))
-        if seg.get("ref") in decoded_polys
-        and hv(decoded_polys[seg["ref"]][0], OSM_BASEL_SBB) <= 500.0
-        and poly_length_m(decoded_polys[seg["ref"]]) < 40000.0
-    ]
-    if v.check(bool(s22_s6), "D[G5]: Missing 22.01 S6 segment starting at Basel SBB"):
-        si_s6, seg_s6, pts_s6 = s22_s6[0]
-        d_riehen = pt_to_poly_m(OSM_RIEHEN, pts_s6)
-        d_stetten = hv(pts_s6[-1], OSM_LOERRACH_STETTEN)
-        d_weil = pt_to_poly_m(OSM_WEIL_AM_RHEIN, pts_s6)
+        dp23_stops = dayplan.get("24.01", {}).get("s", [])
         v.check(
-            d_riehen <= 250.0,
-            f"D[G5]: 22.01 S6 (s[{si_s6}]) misses Riehen by {d_riehen:.1f} m (limit <= 250 m)",
-        )
-        v.check(
-            d_stetten <= 60.0,
-            f"D[G5]: 22.01 S6 (s[{si_s6}]) ends {d_stetten:.1f} m from Lörrach-Stetten (limit <= 60 m)",
-        )
-        v.check(
-            d_weil > 500.0,
-            f"D[G5]: 22.01 S6 (s[{si_s6}]) routes through Weil am Rhein ({d_weil:.1f} m — wrong S5 Gartenbahn line!)",
+            "~Лаутербруннен и Штауббах" in dp23_stops and "Лаутербруннен и Штауббах" not in dp23_stops,
+            "D[24.01]: DAYPLAN['24.01'].s must prefix 'Лаутербруннен и Штауббах' with '~'",
         )
 
-    # 5b. 5.02 M4 Budapest: must stay on real M4 corridor ending at Kálvin tér (<= 120 m), never continue to Deák
-    s5_m4 = [
-        (si, seg, decoded_polys[seg["ref"]])
-        for si, seg in enumerate(dayr.get("5.02", {}).get("s", []))
-        if seg.get("ref") in decoded_polys
-        and hv(decoded_polys[seg["ref"]][0], OSM_KELENFOLD) <= 300.0
-        and poly_length_m(decoded_polys[seg["ref"]]) < 25000.0
-    ]
-    if v.check(bool(s5_m4), "D[G5]: Missing 5.02 M4 metro segment starting at Budapest-Kelenföld"):
-        si_m4, seg_m4, pts_m4 = s5_m4[0]
-        d_kalvin = hv(pts_m4[-1], OSM_KALVIN_TER)
-        d_deak = hv(pts_m4[-1], OSM_DEAK_TER)
-        v.check(
-            d_kalvin <= 120.0,
-            f"D[G5]: 5.02 M4 (s[{si_m4}]) ends {d_kalvin:.1f} m from Kálvin tér (limit <= 120 m)",
-        )
-        v.check(
-            d_deak > 400.0,
-            f"D[G5]: 5.02 M4 (s[{si_m4}]) erroneously continues to Deák Ferenc tér ({d_deak:.1f} m)",
-        )
+        # Regression guard for 23.01 (shifted 22.01) Lörrach 175 -> 174 km consistency
+        for x in xfer.get("23.01", []):
+            v.check(
+                "175 км" not in str(x.get("d", "")),
+                f"D[23.01]: xfer['23.01'] ({x.get('n')}) still contains stale '175 км': {x.get('d')!r}",
+            )
 
-    # 5c. 8.02 BUD Terminal 2 & AIR_OUT, 20.01 CDG Terminal 2 / RER & AIR_IN
-    s8_segs = [
-        decoded_polys[seg["ref"]]
-        for seg in dayr.get("8.02", {}).get("s", [])
-        if seg.get("ref") in decoded_polys
-    ]
-    if v.check(bool(s8_segs), "D[G5]: Missing 8.02 bus segment to BUD"):
-        bud_end = s8_segs[-1][-1]
-        d_bud_bus = min(hv(bud_end, OSM_BUD_100E), hv(bud_end, OSM_BUD_T2))
-        v.check(
-            d_bud_bus <= 120.0,
-            f"D[G5]: 8.02 bus ends {d_bud_bus:.1f} m from BUD Terminal 2 / 100E stop (limit <= 120 m)",
-        )
-    d_air_out = hv(itin["AIR_OUT"], OSM_BUD_T2)
-    v.check(
-        d_air_out <= 150.0,
-        f"D[G5]: AIR_OUT is {d_air_out:.1f} m from BUD Terminal 2 (limit <= 150 m)",
-    )
-    bud_stop_ll = place_coords.get("Аэропорт Будапешт (BUD)")
-    if v.check(bud_stop_ll is not None, "D[G5]: Missing 'Аэропорт Будапешт (BUD)' in itinerary places"):
-        d_bud_stop = hv(bud_stop_ll, OSM_BUD_T2)
-        v.check(
-            d_bud_stop <= 150.0,
-            f"D[G5]: 'Аэропорт Будапешт (BUD)' pin is {d_bud_stop:.1f} m from BUD Terminal 2 (limit <= 150 m)",
-        )
+        # --- Guard 5: OSM Geometry & Anti-Coarsening Guard ---
+        # 5a. 23.01 S6 Wiesentalbahn: must pass near Riehen (<= 250 m), end at Lörrach-Stetten (<= 60 m), never S5 Weil am Rhein
+        s22_s6 = [
+            (si, seg, decoded_polys[seg["ref"]])
+            for si, seg in enumerate(dayr.get("23.01", {}).get("s", []))
+            if seg.get("ref") in decoded_polys
+            and hv(decoded_polys[seg["ref"]][0], OSM_BASEL_SBB) <= 500.0
+            and poly_length_m(decoded_polys[seg["ref"]]) < 40000.0
+        ]
+        if v.check(bool(s22_s6), "D[G5]: Missing 23.01 S6 segment starting at Basel SBB"):
+            si_s6, seg_s6, pts_s6 = s22_s6[0]
+            d_riehen = pt_to_poly_m(OSM_RIEHEN, pts_s6)
+            d_stetten = hv(pts_s6[-1], OSM_LOERRACH_STETTEN)
+            d_weil = pt_to_poly_m(OSM_WEIL_AM_RHEIN, pts_s6)
+            v.check(
+                d_riehen <= 250.0,
+                f"D[G5]: 23.01 S6 (s[{si_s6}]) misses Riehen by {d_riehen:.1f} m (limit <= 250 m)",
+            )
+            v.check(
+                d_stetten <= 60.0,
+                f"D[G5]: 23.01 S6 (s[{si_s6}]) ends {d_stetten:.1f} m from Lörrach-Stetten (limit <= 60 m)",
+            )
+            v.check(
+                d_weil > 500.0,
+                f"D[G5]: 23.01 S6 (s[{si_s6}]) routes through Weil am Rhein ({d_weil:.1f} m — wrong S5 Gartenbahn line!)",
+            )
 
-    d_air_in = hv(itin["AIR_IN"], OSM_CDG_T2_RER)
-    v.check(
-        d_air_in <= 250.0,
-        f"D[G5]: AIR_IN is {d_air_in:.1f} m from CDG Terminal 2 / RER (limit <= 250 m)",
-    )
-    cdg_stop_ll = place_coords.get("Аэропорт Шарль-де-Голль (CDG)")
-    if v.check(cdg_stop_ll is not None, "D[G5]: Missing 'Аэропорт Шарль-де-Голль (CDG)' in itinerary places"):
-        d_cdg_stop = hv(cdg_stop_ll, OSM_CDG_T2_RER)
+        # 5b. 5.02 M4 Budapest: must stay on real M4 corridor ending at Kálvin tér (<= 120 m), never continue to Deák
+        s5_m4 = [
+            (si, seg, decoded_polys[seg["ref"]])
+            for si, seg in enumerate(dayr.get("5.02", {}).get("s", []))
+            if seg.get("ref") in decoded_polys
+            and hv(decoded_polys[seg["ref"]][0], OSM_KELENFOLD) <= 300.0
+            and poly_length_m(decoded_polys[seg["ref"]]) < 25000.0
+        ]
+        if v.check(bool(s5_m4), "D[G5]: Missing 5.02 M4 metro segment starting at Budapest-Kelenföld"):
+            si_m4, seg_m4, pts_m4 = s5_m4[0]
+            d_kalvin = hv(pts_m4[-1], OSM_KALVIN_TER)
+            d_deak = hv(pts_m4[-1], OSM_DEAK_TER)
+            v.check(
+                d_kalvin <= 120.0,
+                f"D[G5]: 5.02 M4 (s[{si_m4}]) ends {d_kalvin:.1f} m from Kálvin tér (limit <= 120 m)",
+            )
+            v.check(
+                d_deak > 400.0,
+                f"D[G5]: 5.02 M4 (s[{si_m4}]) erroneously continues to Deák Ferenc tér ({d_deak:.1f} m)",
+            )
+
+        # 5c. 8.02 BUD Terminal 2 & AIR_OUT, 20.01 CDG Terminal 2 / RER & AIR_IN
+        s8_segs = [
+            decoded_polys[seg["ref"]]
+            for seg in dayr.get("8.02", {}).get("s", [])
+            if seg.get("ref") in decoded_polys
+        ]
+        if v.check(bool(s8_segs), "D[G5]: Missing 8.02 bus segment to BUD"):
+            bud_end = s8_segs[-1][-1]
+            d_bud_bus = min(hv(bud_end, OSM_BUD_100E), hv(bud_end, OSM_BUD_T2))
+            v.check(
+                d_bud_bus <= 120.0,
+                f"D[G5]: 8.02 bus ends {d_bud_bus:.1f} m from BUD Terminal 2 / 100E stop (limit <= 120 m)",
+            )
+        d_air_out = hv(itin["AIR_OUT"], OSM_BUD_T2)
         v.check(
-            d_cdg_stop <= 250.0,
-            f"D[G5]: 'Аэропорт Шарль-де-Голль (CDG)' pin is {d_cdg_stop:.1f} m from CDG Terminal 2 / RER (limit <= 250 m)",
+            d_air_out <= 150.0,
+            f"D[G5]: AIR_OUT is {d_air_out:.1f} m from BUD Terminal 2 (limit <= 150 m)",
         )
+        bud_stop_ll = place_coords.get("Аэропорт Будапешт (BUD)")
+        if v.check(bud_stop_ll is not None, "D[G5]: Missing 'Аэропорт Будапешт (BUD)' in itinerary places"):
+            d_bud_stop = hv(bud_stop_ll, OSM_BUD_T2)
+            v.check(
+                d_bud_stop <= 150.0,
+                f"D[G5]: 'Аэропорт Будапешт (BUD)' pin is {d_bud_stop:.1f} m from BUD Terminal 2 (limit <= 150 m)",
+            )
+
+        d_air_in = hv(itin["AIR_IN"], OSM_CDG_T2_RER)
+        v.check(
+            d_air_in <= 250.0,
+            f"D[G5]: AIR_IN is {d_air_in:.1f} m from CDG Terminal 2 / RER (limit <= 250 m)",
+        )
+        cdg_stop_ll = place_coords.get("Аэропорт Шарль-де-Голль (CDG)")
+        if v.check(cdg_stop_ll is not None, "D[G5]: Missing 'Аэропорт Шарль-де-Голль (CDG)' in itinerary places"):
+            d_cdg_stop = hv(cdg_stop_ll, OSM_CDG_T2_RER)
+            v.check(
+                d_cdg_stop <= 250.0,
+                f"D[G5]: 'Аэропорт Шарль-де-Голль (CDG)' pin is {d_cdg_stop:.1f} m from CDG Terminal 2 / RER (limit <= 250 m)",
+            )
 
     # 5d. Anti-coarsening: transit rail/metro/bus max consecutive vertex hop must be reasonable
     for d, dp in dayplan.items():
@@ -2046,24 +2343,29 @@ def validate_sections_c_and_d(v: Validator) -> None:
             hop_limit = 6000.0 if seg_len >= 50000.0 else 2500.0
             v.check(
                 max_hop <= hop_limit,
-                f"D[G5]: Transit segment dayr[{d}].s[{si}] ({ref}, {seg_len / 1000:.1f} km) has coarse vertex hop {max_hop:.0f} m (limit <= {hop_limit:.0f} m)",
+                f"D[G5][{trip_id}]: Transit segment dayr[{d}].s[{si}] ({ref}, {seg_len / 1000:.1f} km) has coarse vertex hop {max_hop:.0f} m (limit <= {hop_limit:.0f} m)",
             )
 
-    # --- Guard 6: Zero Drone & Zero Currency Notes Guard (data/*.json) ---
-    data_dir = ROOT / "data"
-    for fname in DATA_FILES:
+    # --- Guard 6: Zero Drone & Zero Currency Notes Guard (<trip dataDir>/*.json) ---
+    for fname in TRIP_DATA_FILES:
         raw_txt = (data_dir / fname).read_text(encoding="utf-8")
         drn_hits = DRONE_RE.findall(raw_txt)
         v.check(
             not drn_hits,
-            f"D[G6]: data/{fname} contains forbidden drone mention(s): {drn_hits[:5]}",
+            f"D[G6][{trip_id}]: {rel_dir}/{fname} contains forbidden drone mention(s): {drn_hits[:5]}",
         )
+        if is_istanbul:
+            rel_hits = ISTANBUL_RELIC_RE.findall(raw_txt)
+            v.check(
+                not rel_hits,
+                f"D[G6][{trip_id}]: {rel_dir}/{fname} contains forbidden legacy disclaimer(s): {rel_hits[:5]}",
+            )
     for fname in ("guide.json", "viewpoints.json", "itinerary.json", "places-extra.json"):
         raw_txt = (data_dir / fname).read_text(encoding="utf-8")
         cur_hits = CURRENCY_NOTE_RE.findall(raw_txt)
         v.check(
             not cur_hits,
-            f"D[G6]: data/{fname} contains forbidden currency-note mention(s): {cur_hits[:5]}",
+            f"D[G6][{trip_id}]: {rel_dir}/{fname} contains forbidden currency-note mention(s): {cur_hits[:5]}",
         )
 
 
@@ -2238,6 +2540,16 @@ def validate_section_e(v: Validator) -> None:
             f"E[Perf]: css/layout.css must not apply live backdrop-filter to .card2 rail (found in {card2_blur_rules}; see AGENTS.md)",
         )
 
+        peek_blur_rules = [
+            sel
+            for sel, body in layout_rules
+            if re.search(r"(?:^|[\s,+>~])\.trip-peek(?:-[lr])?\b", sel) and has_active_backdrop_filter(body)
+        ]
+        v.check(
+            not peek_blur_rules,
+            f"E[Perf]: css/layout.css must not apply live backdrop-filter to .trip-peek* tabs (found in {peek_blur_rules}; see AGENTS.md)",
+        )
+
         has_moving_no_blur = any(
             "body.map-moving" in sel
             and re.search(r"(?:^|[;\s])backdrop-filter\s*:\s*none\b", body, re.I)
@@ -2270,6 +2582,16 @@ def validate_section_e(v: Validator) -> None:
         v.check(
             not comp_card2_blur,
             f"E[Perf]: css/components.css must not apply live backdrop-filter to .card2 (found in {comp_card2_blur}; see AGENTS.md)",
+        )
+
+        comp_peek_blur = [
+            sel
+            for sel, body in comp_rules
+            if re.search(r"(?:^|[\s,+>~])\.trip-peek(?:-[lr])?\b", sel) and has_active_backdrop_filter(body)
+        ]
+        v.check(
+            not comp_peek_blur,
+            f"E[Perf]: css/components.css must not apply live backdrop-filter to .trip-peek* (found in {comp_peek_blur}; see AGENTS.md)",
         )
 
         kf_m = re.search(r"@keyframes\s+lgpop\s*\{", comp_clean)

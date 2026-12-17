@@ -54,7 +54,7 @@ body.map-moving #sheet {
   background: var(--lg-hi), var(--lg-moving);
 }
 
-/* Top floating header capsule */
+/* Top floating header capsule (swipeable multi-trip carousel) */
 #top {
   position: fixed;
   left: 10px;
@@ -68,6 +68,102 @@ body.map-moving #sheet {
   gap: 8px 12px;
   align-items: center;
   z-index: 5;
+  will-change: transform;
+}
+body.has-multi-trip #top {
+  left: 15px;
+  right: 15px;
+}
+.trip-hd {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  min-width: 0;
+}
+.trip-arr {
+  display: none;
+}
+.trip-dots {
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  z-index: 2;
+}
+.trip-dots[hidden] {
+  display: none;
+}
+.tdot {
+  border: 0;
+  background: none;
+  padding: 3px 2px 2px;
+  margin: 0;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.tdot i {
+  display: block;
+  width: 4px;
+  height: 4px;
+  border-radius: 99px;
+  background: var(--color-neutral-400);
+  opacity: .65;
+  transition: width .22s cubic-bezier(.22, 1, .36, 1), background-color .2s, opacity .2s;
+}
+.tdot.on i {
+  width: 14px;
+  background: var(--color-accent);
+  opacity: 1;
+}
+
+/* Mobile adjacent-trip peeking ghost tabs (no live backdrop-filter for GPU perf) */
+.trip-peek {
+  position: fixed;
+  top: calc(max(env(safe-area-inset-top, 0px), var(--sat, 0px)) + 10px);
+  height: var(--topInnerH, 76px);
+  width: 9px;
+  padding: 0;
+  border: 0;
+  z-index: 5;
+  cursor: pointer;
+  background: var(--lg-hi), var(--lg-card);
+  box-shadow: var(--lg-rim), 0 6px 18px rgba(52, 30, 20, .10);
+  transition: transform .18s cubic-bezier(.22, 1, .36, 1), opacity .18s;
+  overflow: hidden;
+}
+html[data-theme=dark] .trip-peek {
+  box-shadow: var(--lg-rim), 0 8px 22px rgba(0, 0, 0, .42);
+}
+.trip-peek::after {
+  content: '';
+  position: absolute;
+  top: 16px;
+  bottom: 16px;
+  width: 3px;
+  border-radius: 99px;
+  background: var(--peek-c, var(--color-accent));
+  opacity: .78;
+}
+.trip-peek-l {
+  left: 0;
+  border-radius: 0 18px 18px 0;
+}
+.trip-peek-l::after {
+  right: 2px;
+}
+.trip-peek-r {
+  right: 0;
+  border-radius: 18px 0 0 18px;
+}
+.trip-peek-r::after {
+  left: 2px;
+}
+.trip-peek[hidden] {
+  display: none;
 }
 #top h1 {
   margin: 0;
@@ -104,6 +200,25 @@ body.map-moving #sheet {
 @container (max-width: 262px) {
   #top h1 .h-short { display: none; }
   #top h1 .h-min { display: inline; }
+}
+@container (max-width: 170px) {
+  #top h1 span { display: none; }
+}
+#top:has(#todayBtn:not([hidden])) {
+  gap: 8px 6px;
+  padding-left: 12px;
+}
+#top:has(#todayBtn:not([hidden])) .tb {
+  gap: 4px;
+}
+#top:has(#todayBtn:not([hidden])) .btn-icon {
+  width: 32px;
+  height: 32px;
+}
+#top:has(#todayBtn:not([hidden])) #todayBtn {
+  height: 32px;
+  padding: 0 10px;
+  font-size: 11px;
 }
 
 .tb {
@@ -260,6 +375,7 @@ html[data-theme=dark] #strip .sg.on .dy::before {
   display: flex;
   gap: 8px;
   overflow-x: auto;
+  overflow-anchor: none;
   scroll-snap-type: x mandatory;
   scroll-padding: 0 16px;
   scrollbar-width: none;
@@ -485,6 +601,13 @@ html[data-theme=dark] #pop::-webkit-scrollbar-thumb {
     padding: 9px 10px 10px 12px;
     gap: 8px 6px;
   }
+  body.has-multi-trip #top {
+    left: 13px;
+    right: 13px;
+  }
+  .trip-peek {
+    width: 8px;
+  }
   #top h1 {
     font-size: 13px;
     gap: 5px;
@@ -495,6 +618,9 @@ html[data-theme=dark] #pop::-webkit-scrollbar-thumb {
   #top .btn-icon {
     width: 32px;
     height: 32px;
+  }
+  #top:has(#todayBtn:not([hidden])) #todayBtn {
+    padding: 0 8px;
   }
   #todayBtn {
     height: 32px;
@@ -529,9 +655,55 @@ html[data-theme=dark] #pop::-webkit-scrollbar-thumb {
     --sw: clamp(320px, 38vw, 400px);
   }
   #top {
+    left: 10px;
     right: auto;
     width: var(--sw);
     z-index: 7;
+  }
+  body.has-multi-trip #top {
+    left: 10px;
+    right: auto;
+  }
+  .trip-peek {
+    display: none;
+  }
+  body.has-multi-trip .trip-hd {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 2px;
+  }
+  body.has-multi-trip .trip-arr {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: var(--lg-ico);
+    color: var(--color-neutral-800);
+    cursor: pointer;
+    transition: background-color .15s, opacity .15s, transform .14s cubic-bezier(.2, 0, 0, 1);
+  }
+  .trip-arr svg {
+    width: 14px;
+    height: 14px;
+    display: block;
+  }
+  .trip-arr:hover:not(:disabled) {
+    background: rgba(46, 32, 26, .12);
+  }
+  html[data-theme=dark] .trip-arr:hover:not(:disabled) {
+    background: rgba(255, 255, 255, .15);
+  }
+  .trip-arr:active:not(:disabled) {
+    transform: scale(.92);
+  }
+  .trip-arr:disabled {
+    opacity: .24;
+    cursor: default;
+  }
+  .trip-arr[hidden] {
+    display: none;
   }
   #cards {
     left: 0;
@@ -601,6 +773,14 @@ html[data-theme=dark] #pop::-webkit-scrollbar-thumb {
     padding: 9px 10px 10px 12px;
     gap: 8px 6px;
   }
+  body.has-multi-trip .trip-arr {
+    width: 18px;
+    height: 22px;
+  }
+  .trip-arr svg {
+    width: 12px;
+    height: 12px;
+  }
   #top h1 {
     font-size: 13px;
     gap: 5px;
@@ -611,6 +791,9 @@ html[data-theme=dark] #pop::-webkit-scrollbar-thumb {
   #top .btn-icon {
     width: 32px;
     height: 32px;
+  }
+  #top:has(#todayBtn:not([hidden])) #todayBtn {
+    padding: 0 8px;
   }
   #todayBtn {
     height: 32px;

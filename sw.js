@@ -1,5 +1,5 @@
-// Eurotour · офлайн-режим (atomic shell v17 + strict cache-first tiles)
-const V = 'eurotour-shell-v17';
+// Eurotour · офлайн-режим (atomic shell v20 + strict cache-first tiles)
+const V = 'eurotour-shell-v20';
 const PRE = 'tiles-pre';
 const RT = 'tiles-rt';
 const MAX_RT = 1500;
@@ -35,12 +35,18 @@ const SHELL = [
   './js/weather.js',
   './js/gps.js',
   './js/offline.js',
+  './data/trips.json',
   './data/itinerary.json',
   './data/routes.json',
   './data/places-extra.json',
   './data/viewpoints.json',
   './data/guide.json',
   './data/basemap.json',
+  './data/istanbul/itinerary.json',
+  './data/istanbul/routes.json',
+  './data/istanbul/places-extra.json',
+  './data/istanbul/viewpoints.json',
+  './data/istanbul/guide.json',
 ];
 
 const SHELL_URLS = new Set(SHELL.map(p => new URL(p, self.location.href).href));
