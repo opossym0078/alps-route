@@ -43,7 +43,6 @@ import {
   CI,
   initStrip,
   initCards,
-  resetCardsScroll,
   selectDay,
   exitDay,
   openLeg,
@@ -184,9 +183,11 @@ function renderTripHeader(trip) {
   }
 
   const todayBtn = $('#todayBtn');
+  const topEl = $('#top');
   if (todayBtn) {
     const hasToday = !!(S.ACTIVE_TODAY_TRIP && S.ACTIVE_TODAY_KEY);
     todayBtn.hidden = !hasToday;
+    if (topEl) topEl.classList.toggle('has-today', hasToday);
     if (hasToday) {
       todayBtn.title = `${S.ACTIVE_TODAY_TRIP.titleShort} · ${S.ACTIVE_TODAY_KEY}`;
     }
@@ -259,7 +260,6 @@ export async function switchTrip(
   initStrip();
   initCards();
   updOff();
-  layout();
 
   const targetDay = dayKey || (selectToday && TODAY && D.DAYPLAN[TODAY] ? TODAY : null);
   if (targetDay && D.DAYPLAN[targetDay]) {
@@ -273,13 +273,9 @@ export async function switchTrip(
       selectDay(targetDay, anim);
     }
   } else {
-    resetCardsScroll();
     focus(0, anim, false);
-    requestAnimationFrame(() => {
-      if (seq === getTripSeq() && !S.DAY && S.cur === 0) resetCardsScroll();
-    });
   }
-  syncVpBtn();
+  syncVpBtn(false);
 
   requestAnimationFrame(() => {
     if (seq !== getTripSeq()) return;
@@ -340,6 +336,7 @@ function initTripCarousel() {
     resetTimer = null;
     topEl.style.transition = '';
     topEl.style.transform = '';
+    topEl.style.willChange = '';
     if (peekL) peekL.style.transform = '';
     if (peekR) peekR.style.transform = '';
   };
@@ -380,6 +377,7 @@ function initTripCarousel() {
         if (Math.abs(ddx) > 10 || Math.abs(ddy) > 10) {
           if (Math.abs(ddx) > Math.abs(ddy) * 1.2) {
             lock = 'x';
+            topEl.style.willChange = 'transform';
             topEl.style.transition = 'none';
           } else {
             lock = 'y';
@@ -729,8 +727,6 @@ async function boot() {
   initInteractions();
   initResizeSync();
 
-  layout();
-
   if (TODAY && D.DAYPLAN[TODAY]) {
     if (isSingleBase()) {
       selectDay(TODAY, false);
@@ -744,7 +740,7 @@ async function boot() {
   } else {
     focus(0, false);
   }
-  syncVpBtn();
+  syncVpBtn(false);
 
   // Handle manifest / deep-link shortcuts (?go=today, ?go=book)
   const go = new URLSearchParams(location.search).get('go');

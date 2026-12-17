@@ -48,7 +48,10 @@ OSM_KALVIN_TER = (47.48990, 19.06137)
 OSM_DEAK_TER = (47.49810, 19.05427)
 OSM_BUD_T2 = (47.43333, 19.26222)
 OSM_BUD_100E = (47.43259, 19.26135)
-OSM_CDG_T2_RER = (49.00397, 2.57067)
+OSM_CDG_T1 = (49.01351, 2.54186)
+OSM_CDG_T1_RER = (49.00988, 2.56127)
+OSM_IST_TERMINAL = (41.25922, 28.74183)
+OSM_AYA_YORGI_SUMMIT = (40.84894, 29.11898)
 OSM_WENGEN_BHF = (46.60501, 7.92087)
 OSM_LAUTERBRUNNEN_BHF = (46.59836, 7.90804)
 OSM_GRINDELWALD_TERMINAL_GONDOLA = (46.62470, 8.01855)
@@ -232,6 +235,36 @@ def pt_to_poly_m(
         if d < best:
             best = d
     return best
+
+
+def find_sharp_reversals(
+    pts: list[list[float]],
+    cos_thresh: float = 0.85,
+    min_leg_m: float = 40.0,
+) -> list[tuple[int, float, float, float, list[float]]]:
+    """Return (idx, cos_back, leg1_m, leg2_m, pt) for sharp ~180 deg U-turn spurs.
+
+    Vectors point outward from vertex pts[i] along both adjacent legs (prev - cur
+    and next - cur) in local equirectangular meters; a 180 deg reversal yields +1.0.
+    """
+    hits: list[tuple[int, float, float, float, list[float]]] = []
+    for i in range(1, len(pts) - 1):
+        a, b, c = pts[i - 1], pts[i], pts[i + 1]
+        leg1 = hv(a, b)
+        leg2 = hv(b, c)
+        if leg1 <= min_leg_m or leg2 <= min_leg_m:
+            continue
+        cos0 = math.cos(math.radians(b[0]))
+        v1x, v1y = (a[1] - b[1]) * cos0, a[0] - b[0]
+        v2x, v2y = (c[1] - b[1]) * cos0, c[0] - b[0]
+        n1 = math.hypot(v1x, v1y)
+        n2 = math.hypot(v2x, v2y)
+        if n1 < 1e-12 or n2 < 1e-12:
+            continue
+        cos_back = (v1x * v2x + v1y * v2y) / (n1 * n2)
+        if cos_back > cos_thresh:
+            hits.append((i, cos_back, leg1, leg2, b))
+    return hits
 
 
 def extract_xf_ll(item: Any) -> list[float] | None:
@@ -1561,7 +1594,7 @@ def validate_trip_bundle(v: Validator, trip: dict[str, Any], data_dir: Path) -> 
         v.check(len(walks) >= 31, f"C[{trip_id}]: Expected >= 31 walks in routes.json (31 walks + xfer connectors), got {len(walks)}")
     elif is_istanbul:
         v.check(len(lifts) >= 7, f"C[{trip_id}]: Expected >= 7 lifts/ferries in routes.json, got {len(lifts)}")
-        v.check(len(walks) >= 17, f"C[{trip_id}]: Expected >= 17 walks in routes.json, got {len(walks)}")
+        v.check(len(walks) >= 20, f"C[{trip_id}]: Expected >= 20 OSRM walks/xfer connectors in routes.json, got {len(walks)}")
 
     # Decode all polylines & verify zero duplicates
     decoded_polys: dict[str, list[list[float]]] = {}
@@ -2287,7 +2320,7 @@ def validate_trip_bundle(v: Validator, trip: dict[str, Any], data_dir: Path) -> 
                 f"D[G5]: 5.02 M4 (s[{si_m4}]) erroneously continues to Deák Ferenc tér ({d_deak:.1f} m)",
             )
 
-        # 5c. 8.02 BUD Terminal 2 & AIR_OUT, 20.01 CDG Terminal 2 / RER & AIR_IN
+        # 5c. 8.02 BUD Terminal 2 & AIR_OUT, 20.01 CDG Terminal 1 / CDGVAL / Roissypôle RER B & AIR_IN
         s8_segs = [
             decoded_polys[seg["ref"]]
             for seg in dayr.get("8.02", {}).get("s", [])
@@ -2313,17 +2346,41 @@ def validate_trip_bundle(v: Validator, trip: dict[str, Any], data_dir: Path) -> 
                 f"D[G5]: 'Аэропорт Будапешт (BUD)' pin is {d_bud_stop:.1f} m from BUD Terminal 2 (limit <= 150 m)",
             )
 
-        d_air_in = hv(itin["AIR_IN"], OSM_CDG_T2_RER)
+        d_air_in = hv(itin["AIR_IN"], OSM_CDG_T1)
         v.check(
             d_air_in <= 250.0,
-            f"D[G5]: AIR_IN is {d_air_in:.1f} m from CDG Terminal 2 / RER (limit <= 250 m)",
+            f"D[G5]: AIR_IN is {d_air_in:.1f} m from CDG Terminal 1 (limit <= 250 m)",
         )
         cdg_stop_ll = place_coords.get("Аэропорт Шарль-де-Голль (CDG)")
         if v.check(cdg_stop_ll is not None, "D[G5]: Missing 'Аэропорт Шарль-де-Голль (CDG)' in itinerary places"):
-            d_cdg_stop = hv(cdg_stop_ll, OSM_CDG_T2_RER)
+            d_cdg_stop = hv(cdg_stop_ll, OSM_CDG_T1)
             v.check(
                 d_cdg_stop <= 250.0,
-                f"D[G5]: 'Аэропорт Шарль-де-Голль (CDG)' pin is {d_cdg_stop:.1f} m from CDG Terminal 2 / RER (limit <= 250 m)",
+                f"D[G5]: 'Аэропорт Шарль-де-Голль (CDG)' pin is {d_cdg_stop:.1f} m from CDG Terminal 1 (limit <= 250 m)",
+            )
+        s20_by_ref = {
+            seg["ref"]: decoded_polys[seg["ref"]]
+            for seg in dayr.get("20.01", {}).get("s", [])
+            if seg.get("ref") in decoded_polys
+        }
+        if v.check("20.01_cdgval" in s20_by_ref, "D[G5]: Missing 20.01_cdgval segment in dayr['20.01'].s"):
+            cdgval_pts = s20_by_ref["20.01_cdgval"]
+            d_cdgval_start = hv(cdgval_pts[0], OSM_CDG_T1)
+            d_cdgval_end = hv(cdgval_pts[-1], OSM_CDG_T1_RER)
+            v.check(
+                d_cdgval_start <= 100.0,
+                f"D[G5]: 20.01_cdgval starts {d_cdgval_start:.1f} m from CDG Terminal 1 (limit <= 100 m)",
+            )
+            v.check(
+                d_cdgval_end <= 100.0,
+                f"D[G5]: 20.01_cdgval ends {d_cdgval_end:.1f} m from Aéroport CDG 1 / Roissypôle RER B (limit <= 100 m)",
+            )
+        if v.check("20.01_0" in s20_by_ref, "D[G5]: Missing 20.01_0 RER B segment in dayr['20.01'].s"):
+            rer_pts = s20_by_ref["20.01_0"]
+            d_rer_start = hv(rer_pts[0], OSM_CDG_T1_RER)
+            v.check(
+                d_rer_start <= 100.0,
+                f"D[G5]: 20.01_0 RER B starts {d_rer_start:.1f} m from Aéroport CDG 1 / Roissypôle (limit <= 100 m, must not start at T2)",
             )
 
     # 5d. Anti-coarsening: transit rail/metro/bus max consecutive vertex hop must be reasonable
@@ -2345,6 +2402,92 @@ def validate_trip_bundle(v: Validator, trip: dict[str, Any], data_dir: Path) -> 
                 max_hop <= hop_limit,
                 f"D[G5][{trip_id}]: Transit segment dayr[{d}].s[{si}] ({ref}, {seg_len / 1000:.1f} km) has coarse vertex hop {max_hop:.0f} m (limit <= {hop_limit:.0f} m)",
             )
+
+    # 5e. Istanbul real-OSM anti-coarsening, airport anchor, anti-spur & zero-teleportation stop proximity guard
+    if is_istanbul:
+        d_ist_in = hv(itin["AIR_IN"], OSM_IST_TERMINAL)
+        v.check(
+            d_ist_in <= 250.0,
+            f"D[G5][istanbul]: AIR_IN is {d_ist_in:.1f} m from IST Terminal (limit <= 250 m)",
+        )
+        d_ist_out = hv(itin["AIR_OUT"], OSM_IST_TERMINAL)
+        v.check(
+            d_ist_out <= 250.0,
+            f"D[G5][istanbul]: AIR_OUT is {d_ist_out:.1f} m from IST Terminal (limit <= 250 m)",
+        )
+        ist_stop_ll = place_coords.get("Аэропорт Стамбул (IST)")
+        if v.check(ist_stop_ll is not None, "D[G5][istanbul]: Missing 'Аэропорт Стамбул (IST)' in itinerary places"):
+            d_ist_stop = hv(ist_stop_ll, OSM_IST_TERMINAL)
+            v.check(
+                d_ist_stop <= 250.0,
+                f"D[G5][istanbul]: 'Аэропорт Стамбул (IST)' pin is {d_ist_stop:.1f} m from IST Terminal (limit <= 250 m)",
+            )
+
+        for hwy_ref in ("16.01_0", "20.01_0"):
+            hpts = decoded_polys.get(hwy_ref, [])
+            v.check(
+                len(hpts) >= 80,
+                f"D[G5][istanbul]: Highway polyline {hwy_ref!r} must have dense OSRM geometry (>= 80 pts), got {len(hpts)}",
+            )
+            hwy_spurs = find_sharp_reversals(hpts, cos_thresh=0.85, min_leg_m=40.0)
+            v.check(
+                not hwy_spurs,
+                f"D[G5][istanbul]: Highway polyline {hwy_ref!r} has {len(hwy_spurs)} sharp 180° U-turn spur(s) "
+                f"(cos > 0.85, legs > 40 m): "
+                f"{[(idx, round(c, 3), round(l1, 1), round(l2, 1), pt) for idx, c, l1, l2, pt in hwy_spurs[:3]]}",
+            )
+
+        buyukada_main_walks = [
+            (wi, wk, wpts)
+            for wi, wk, wpts in decoded_walks
+            if wk.get("d") == "17.01" and isinstance(wk.get("km"), (int, float)) and wk["km"] > 5.0
+        ]
+        if v.check(
+            bool(buyukada_main_walks),
+            "D[G5][istanbul]: Missing 17.01 Büyükada main walk (km > 5)",
+        ):
+            for wi, wk, wpts in buyukada_main_walks:
+                bad_spurs = [
+                    hit
+                    for hit in find_sharp_reversals(wpts, cos_thresh=0.85, min_leg_m=10.0)
+                    if hv(hit[4], OSM_AYA_YORGI_SUMMIT) > 150.0
+                ]
+                v.check(
+                    not bad_spurs,
+                    f"D[G5][istanbul]: Büyükada 17.01 walk[{wi}] (km={wk.get('km')}) has {len(bad_spurs)} dead-end spur(s) "
+                    f"outside Aya Yorgi summit (> 150 m): "
+                    f"{[(idx, round(c, 3), round(l1, 1), round(l2, 1), pt) for idx, c, l1, l2, pt in bad_spurs[:3]]}",
+                )
+
+        for wi, wk, wpts in decoded_walks:
+            w_hop = max_vertex_hop_m(wpts)
+            v.check(
+                w_hop <= 500.0,
+                f"D[G5][istanbul]: walk[{wi}] (day {wk.get('d')}) has coarse hop {w_hop:.0f} m (limit <= 500 m)",
+            )
+        for d, dp in dayplan.items():
+            day_polys = [
+                decoded_polys[sg["ref"]]
+                for sg in dayr.get(d, {}).get("s", [])
+                if sg.get("ref") in decoded_polys
+            ]
+            day_polys.extend(wpts for _, wk, wpts in decoded_walks if wk.get("d") == d)
+            day_polys.extend(lpts for _, lf, lpts in decoded_lifts if lf.get("d") == d)
+            for raw_stop in dp.get("s", []):
+                if raw_stop.startswith("@"):
+                    bi_idx = int(raw_stop[1:])
+                    sll = bases[bi_idx]["ll"]
+                    sname = f"@{bi_idx}"
+                else:
+                    sname = raw_stop[1:] if raw_stop.startswith("~") else raw_stop
+                    sll = place_coords.get(sname)
+                if sll is None or not day_polys:
+                    continue
+                d_stop = min(pt_to_poly_m(sll, poly) for poly in day_polys)
+                v.check(
+                    d_stop <= 60.0,
+                    f"D[G5][istanbul]: Stop {sname!r} on {d} is {d_stop:.1f} m off routed geometry (limit <= 60 m)",
+                )
 
     # --- Guard 6: Zero Drone & Zero Currency Notes Guard (<trip dataDir>/*.json) ---
     for fname in TRIP_DATA_FILES:
@@ -2560,6 +2703,22 @@ def validate_section_e(v: Validator) -> None:
             "E[Perf]: css/layout.css must disable backdrop-filter: none under body.map-moving (see AGENTS.md)",
         )
 
+        v.check(
+            ":has(" not in layout_clean,
+            "E[Perf]: css/layout.css must not use :has() selectors (use explicit class toggles; see AGENTS.md)",
+        )
+
+        top_wc_rules = [
+            sel
+            for sel, body in layout_rules
+            if re.search(r"(?:^|[\s,+>~])#top(?:\b|\[)", sel)
+            and re.search(r"(?:^|[;\s])will-change\s*:", body, re.I)
+        ]
+        v.check(
+            not top_wc_rules,
+            f"E[Perf]: css/layout.css must not apply permanent will-change to #top (found in {top_wc_rules}; toggle dynamically only during drag)",
+        )
+
     tokens_path = ROOT / "css" / "tokens.css"
     if v.check(tokens_path.is_file(), "E: Missing css/tokens.css"):
         tokens_clean = strip_css_comments(tokens_path.read_text(encoding="utf-8"))
@@ -2592,6 +2751,11 @@ def validate_section_e(v: Validator) -> None:
         v.check(
             not comp_peek_blur,
             f"E[Perf]: css/components.css must not apply live backdrop-filter to .trip-peek* (found in {comp_peek_blur}; see AGENTS.md)",
+        )
+
+        v.check(
+            ":has(" not in comp_clean,
+            "E[Perf]: css/components.css must not use :has() selectors (use explicit class toggles; see AGENTS.md)",
         )
 
         kf_m = re.search(r"@keyframes\s+lgpop\s*\{", comp_clean)
@@ -2669,6 +2833,13 @@ def validate_section_e(v: Validator) -> None:
         v.check(
             has_card_excl,
             "E[Perf]: js/ui-cards.js desktop card click guard must exclude [data-day], [data-sh], and [data-guide] (see AGENTS.md)",
+        )
+
+        boc_m = re.search(r"\bexport\s+function\s+buildOverviewCards\s*\([^)]*\)\s*\{", cards_clean)
+        boc_body = extract_braced_block(cards_clean, boc_m.end() - 1) if boc_m else None
+        v.check(
+            boc_body is not None and "animateCards(" not in boc_body,
+            "E[Perf]: js/ui-cards.js buildOverviewCards() must not call animateCards() stagger (collides with map/trip animations; see AGENTS.md)",
         )
 
     state_path = ROOT / "js" / "state.js"

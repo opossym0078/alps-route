@@ -482,6 +482,7 @@ export async function openGuide(t = 'chk') {
   $('#shd').innerHTML = `<div class="num">${svgI('chk', '')}</div><div><div class="nm">Подготовка и справочник</div><div class="sub">${gSub}</div></div><button class="x" id="shx" aria-label="Закрыть">${svgI('x', '')}</button>`;
   $('#shx').onclick = closeSheet;
   sheet.classList.add('on');
+  document.body.classList.add('sheet-open');
   sheet.setAttribute('aria-hidden', 'false');
 
   if (!D.guideLoaded) {
@@ -622,6 +623,7 @@ export async function openSheet(i, tab, dk) {
     `<button class="x" id="shx" aria-label="Закрыть">${svgI('x', '')}</button>`;
   $('#shx').onclick = closeSheet;
   sheet.classList.add('on');
+  document.body.classList.add('sheet-open');
   sheet.setAttribute('aria-hidden', 'false');
 
   if (!D.placesExtraLoaded || !D.guideLoaded || !D.viewpointsLoaded) {
@@ -643,6 +645,7 @@ export async function openSheet(i, tab, dk) {
 export function closeSheet() {
   clearTimeout(_sheetPopTimer);
   _sheetPopTimer = null;
+  document.body.classList.remove('sheet-open');
   const sheet = $('#sheet');
   S.SGUIDE = false;
   if (!sheet) return;

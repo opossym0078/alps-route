@@ -104,7 +104,15 @@ function dayGrad(k) {
 }
 
 export function markStrip() {
-  document.querySelectorAll('.dy').forEach(e => e.classList.toggle('sel', e.dataset.d === S.DAY));
+  document.querySelectorAll('#strip .sg').forEach(sg => {
+    let hasSel = false;
+    sg.querySelectorAll('.dy').forEach(e => {
+      const isSel = e.dataset.d === S.DAY;
+      e.classList.toggle('sel', isSel);
+      if (isSel) hasSel = true;
+    });
+    sg.classList.toggle('has-sel', hasSel);
+  });
 }
 
 export function initStrip() {
@@ -115,13 +123,13 @@ export function initStrip() {
     strip.innerHTML = (b0.days || [])
       .map(
         (d, idx) =>
-          `<div class="sg" style="--n:1" data-i="${idx + 1}" data-d="${d.d}"><button class="dy${isPast(d.d) ? ' past' : ''}${d.d === TD0 ? ' now' : ''}" data-d="${d.d}" aria-label="${d.d} · ${escH(d.t)}"></button><small>${d.d.split('.')[0]}</small></div>`
+          `<div class="sg${d.d === TD0 ? ' has-now' : ''}" style="--n:1" data-i="${idx + 1}" data-d="${d.d}"><button class="dy${isPast(d.d) ? ' past' : ''}${d.d === TD0 ? ' now' : ''}" data-d="${d.d}" aria-label="${d.d} · ${escH(d.t)}"></button><small>${d.d.split('.')[0]}</small></div>`
       )
       .join('');
   } else {
     strip.innerHTML = D.B.map(
       (b, i) =>
-        `<div class="sg" style="--n:${b.days.length}" data-i="${i + 1}">${b.days
+        `<div class="sg${b.days.some(d => d.d === TD0) ? ' has-now' : ''}" style="--n:${b.days.length}" data-i="${i + 1}">${b.days
           .map(
             d =>
               `<button class="dy${isPast(d.d) ? ' past' : ''}${d.d === TD0 ? ' now' : ''}" data-d="${d.d}" aria-label="${d.d} · ${escH(d.t)}"></button>`
@@ -606,7 +614,6 @@ ${ovBottomBar}</article>`;
   if (cards) {
     cards.innerHTML = ch;
     resetCardsScroll();
-    animateCards(0, 80);
   }
 }
 

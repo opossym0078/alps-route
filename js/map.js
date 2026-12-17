@@ -666,18 +666,21 @@ export function layout() {
   S.SW = w ? (parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sw')) || 400) + 20 : 0;
   if (!oh) return;
   const th = oh + 10;
+  const cardsH = w ? 0 : curCardH();
+  const mcRect = S.map ? S.map.getContainer().getBoundingClientRect() : null;
+
+  S.topH = w ? 0 : th;
+  S.cardsH = cardsH;
+  if (mcRect) _mcRect = mcRect;
   if (_lastTopH !== th) {
     _lastTopH = th;
     document.documentElement.style.setProperty('--topH', th + 'px');
     document.documentElement.style.setProperty('--topInnerH', oh + 'px');
   }
-  S.topH = w ? 0 : th;
-  S.cardsH = w ? 0 : curCardH();
-  if (_lastCardsH !== S.cardsH) {
-    _lastCardsH = S.cardsH;
-    document.documentElement.style.setProperty('--cardsH', S.cardsH + 'px');
+  if (_lastCardsH !== cardsH) {
+    _lastCardsH = cardsH;
+    document.documentElement.style.setProperty('--cardsH', cardsH + 'px');
   }
-  if (S.map) _mcRect = S.map.getContainer().getBoundingClientRect();
 }
 
 export function fly(bb, mz, anim) {
@@ -765,7 +768,7 @@ export function renderViewpoints() {
   });
 }
 
-export function syncVpBtn() {
+export function syncVpBtn(render = true) {
   const b = $('#vpBtn');
   if (b) {
     b.classList.toggle('on', S.VP_ON);
@@ -779,7 +782,7 @@ export function syncVpBtn() {
     const p = $('#pop');
     if (p && p.dataset.vp === '1') hidePop();
   }
-  renderViewpoints();
+  if (render) renderViewpoints();
 }
 
 export function toggleViewpoints() {
@@ -810,9 +813,10 @@ export function selDn(k) {
 function addStyledSeg(sg, fallbackCc, { lyrRoute, rOpt, on, hi, past, cls, casL, fgL, ovL }) {
   const kind = sg.kind || '';
   if (kind === 'xfer') {
+    const xOpt = S.rdStatic ? { renderer: S.rdStatic } : rOpt;
     const pw = hi
       ? L.polyline(sg.p, {
-          ...rOpt,
+          ...xOpt,
           color: CAS(),
           weight: on ? 6.5 : 4.5,
           opacity: 0.9,
@@ -827,7 +831,7 @@ function addStyledSeg(sg, fallbackCc, { lyrRoute, rOpt, on, hi, past, cls, casL,
             a: s.a,
             b: s.b,
             pl: L.polyline(s.p, {
-              ...rOpt,
+              ...xOpt,
               color: CC(s.c),
               weight: on ? 3 : 2.2,
               dashArray: '3 6',
@@ -841,7 +845,7 @@ function addStyledSeg(sg, fallbackCc, { lyrRoute, rOpt, on, hi, past, cls, casL,
               a: 0,
               b: sg.p.length - 1,
               pl: L.polyline(sg.p, {
-                ...rOpt,
+                ...xOpt,
                 color: S.GREY,
                 weight: on ? 3 : 2,
                 dashArray: '3 6',
@@ -1437,10 +1441,19 @@ export function renderDay(anim = true) {
     const casL = [];
     const fgL = [];
     const ovL = [];
+    const useCanvas = !!(rdStatic && (segs.length > 3 || !anim || RM()));
+    const rOpt = useCanvas ? { renderer: rdStatic } : {};
+    const cls = useCanvas ? '' : 'drw-h';
     segs.forEach(sg => {
-      addStyledSeg(sg, baseCc, { lyrRoute, rOpt: {}, on: true, hi: true, past: false, cls: 'drw-h', casL, fgL, ovL });
+      addStyledSeg(sg, baseCc, { lyrRoute, rOpt, on: true, hi: true, past: false, cls, casL, fgL, ovL });
     });
-    DRAW(casL, fgL, anim, ovL);
+    if (useCanvas) {
+      fgL.forEach(l => l.bringToFront());
+      ovL.forEach(l => l.bringToFront());
+      DRAW([], [], false);
+    } else {
+      DRAW(casL, fgL, anim, ovL);
+    }
   }
 
   const routedPts = [...pts, ...dayWalks.flatMap(w => w.c), ...dayLifts.flatMap(l => l.c)];

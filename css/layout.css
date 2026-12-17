@@ -68,7 +68,6 @@ body.map-moving #sheet {
   gap: 8px 12px;
   align-items: center;
   z-index: 5;
-  will-change: transform;
 }
 body.has-multi-trip #top {
   left: 15px;
@@ -107,15 +106,17 @@ body.has-multi-trip #top {
 }
 .tdot i {
   display: block;
-  width: 4px;
+  width: 14px;
   height: 4px;
   border-radius: 99px;
   background: var(--color-neutral-400);
   opacity: .65;
-  transition: width .22s cubic-bezier(.22, 1, .36, 1), background-color .2s, opacity .2s;
+  transform: scaleX(.286);
+  transform-origin: center;
+  transition: transform .22s cubic-bezier(.22, 1, .36, 1), background-color .2s, opacity .2s;
 }
 .tdot.on i {
-  width: 14px;
+  transform: scaleX(1);
   background: var(--color-accent);
   opacity: 1;
 }
@@ -204,18 +205,18 @@ html[data-theme=dark] .trip-peek {
 @container (max-width: 170px) {
   #top h1 span { display: none; }
 }
-#top:has(#todayBtn:not([hidden])) {
+#top.has-today {
   gap: 8px 6px;
   padding-left: 12px;
 }
-#top:has(#todayBtn:not([hidden])) .tb {
+#top.has-today .tb {
   gap: 4px;
 }
-#top:has(#todayBtn:not([hidden])) .btn-icon {
+#top.has-today .btn-icon {
   width: 32px;
   height: 32px;
 }
-#top:has(#todayBtn:not([hidden])) #todayBtn {
+#top.has-today #todayBtn {
   height: 32px;
   padding: 0 10px;
   font-size: 11px;
@@ -305,8 +306,8 @@ html[data-theme=dark] #themeBtn .th-m {
 }
 #strip .sg.on small,
 #strip .sg.sel small,
-#strip .sg:has(.dy.sel) small,
-#strip .sg:has(.dy.now) small {
+#strip .sg.has-sel small,
+#strip .sg.has-now small {
   color: var(--color-neutral-900);
   font-weight: 700;
 }
@@ -385,8 +386,8 @@ html[data-theme=dark] #strip .sg.on .dy::before {
 #cards::-webkit-scrollbar {
   display: none;
 }
-body:has(#sheet.on) #cards,
-body:has(#sheet.on) #cards > .card2 {
+body.sheet-open #cards,
+body.sheet-open #cards > .card2 {
   opacity: 0;
   pointer-events: none;
 }
@@ -619,7 +620,7 @@ html[data-theme=dark] #pop::-webkit-scrollbar-thumb {
     width: 32px;
     height: 32px;
   }
-  #top:has(#todayBtn:not([hidden])) #todayBtn {
+  #top.has-today #todayBtn {
     padding: 0 8px;
   }
   #todayBtn {
@@ -792,7 +793,7 @@ html[data-theme=dark] #pop::-webkit-scrollbar-thumb {
     width: 32px;
     height: 32px;
   }
-  #top:has(#todayBtn:not([hidden])) #todayBtn {
+  #top.has-today #todayBtn {
     padding: 0 8px;
   }
   #todayBtn {
