@@ -1859,10 +1859,11 @@ export async function showPop(bi, si) {
       const siteBtn = v.site
         ? `<a class="btn btn-secondary" href="${escAttr(v.site)}" target="_blank" rel="noopener" title="${escAttr(vSiteLbl)}${vHost ? ' · ' + escAttr(vHost) : ''}">${svgI('web')}Сайт</a>`
         : '';
-      pop.innerHTML = `<div class="pic">${svgI('cam', '')}</div><div class="vp-dl"><h3>${escH(v.n)}</h3>${v.en ? `<div class="vp-en">${escH(v.en)}</div>` : ''}<div class="vp-badges">${tB}${dayB}</div>${tktHtml}${pkHtml}<p><b>Участок:</b> ${escH(v.leg)}</p><p><b>Крюк и подход:</b> ${escH(v.det)}</p><p><b>Зима и свет:</b> ${escH(v.win)}</p><p><b>Камера (A7 IV / Pocket 4P):</b> ${escH(v.cam)}</p><div class="hl"><a class="btn btn-secondary" href="${escAttr(vpMapUrl(v))}" target="_blank" rel="noopener">${svgI('pin')}Google Maps</a>${pkBtn}${siteBtn}</div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
+      pop.innerHTML = `<div class="pic">${svgI('cam', '')}</div><div class="pop-main"><h3>${escH(v.n)}</h3><div class="vp-badges">${tB}${dayB}</div>${v.det ? `<p class="pop-meta"><span class="drv">${escH(v.det)}</span></p>` : ''}${tktHtml}${pkHtml}${v.cam ? `<p class="pop-desc">${escH(v.cam)}</p>` : ''}${v.win ? `<p class="pop-tip"><b>Свет и зима:</b> ${escH(v.win)}</p>` : ''}<div class="hl"><a class="btn btn-secondary" href="${escAttr(vpMapUrl(v))}" target="_blank" rel="noopener">${svgI('pin')}Google Maps</a>${pkBtn}${siteBtn}</div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
     } else if (bi.xf) {
       let hubBody = '';
       let extraBtns = '';
+      let hasHubDesc = false;
       let xMap = bi.u || gSearchU(String(bi.n || '').replace(/^Пересадка\s*·\s*/, ''));
       if (bi.hub && bi.hub.s) {
         const hs = bi.hub.s;
@@ -1875,15 +1876,24 @@ export async function showPop(bi, si) {
         const siteMeta = (D.SITE_LABEL && D.SITE_LABEL[hName]) || 'Официальный сайт';
         hubBody += renderTicket(hName, pr, !!(pk || pki), hs[3]);
         hubBody += renderParkBox(pk, pki);
-        if (hd && hd[1]) hubBody += `<p class="pop-desc">${hd[1]}</p>`;
-        if (hd && hd[2]) hubBody += `<p class="pop-tip"><b>Интересно:</b> ${hd[2]}</p>`;
+        if (hd && hd[1]) {
+          hubBody += `<p class="pop-desc">${hd[1]}</p>`;
+          hasHubDesc = true;
+        }
+        if (hd && hd[2]) {
+          const tipLbl =
+            hs[3] === 'fod' || hs[3] === 'cof' || hs[3] === 'mnt' || hs[3] === 'trn' || hs[3] === 'car' || hs[3] === 'pln'
+              ? 'Важно:'
+              : 'Интересно:';
+          hubBody += `<p class="pop-tip"><b>${tipLbl}</b> ${hd[2]}</p>`;
+        }
         xMap = gm(hs) || xMap;
         const host = site ? siteHost(site) : '';
         if (site) {
           extraBtns += `<a class="btn btn-secondary" href="${escAttr(site)}" target="_blank" rel="noopener" title="${escAttr(siteMeta)}${host ? ' · ' + escAttr(host) : ''}">${svgI('web')}Сайт</a>`;
         }
       }
-      pop.innerHTML = `<div class="pic">${svgI('xf', '')}</div><div class="pop-main"><h3>${escH(bi.n)}</h3><p class="pop-meta"><b>${escH(bi.d)}</b> · <span class="drv">${escH(bi.dr)}</span></p>${bi.ds ? `<p class="pop-desc">${escH(bi.ds)}</p>` : ''}${hubBody}<div class="hl"><a class="btn btn-secondary" href="${escAttr(xMap)}" target="_blank" rel="noopener">${svgI('pin')}Google Maps</a>${extraBtns}</div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
+      pop.innerHTML = `<div class="pic">${svgI('xf', '')}</div><div class="pop-main"><h3>${escH(bi.n)}</h3><p class="pop-meta"><b>${escH(bi.d)}</b> · <span class="drv">${escH(bi.dr)}</span></p>${!hasHubDesc && bi.ds ? `<p class="pop-desc">${escH(bi.ds)}</p>` : ''}${hubBody}<div class="hl"><a class="btn btn-secondary" href="${escAttr(xMap)}" target="_blank" rel="noopener">${svgI('pin')}Google Maps</a>${extraBtns}</div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
     } else if (bi.mid) {
       const mMap = gSearchU(bi.n);
       pop.innerHTML = `<div class="pic">${svgI('cbl', '')}</div><div class="pop-main"><h3>${escH(bi.n)}</h3><p class="pop-meta"><b>${escH(bi.d)}</b> · <span class="drv">${escH(bi.dr)}</span></p><p class="pop-desc">${escH(bi.ds)}</p><div class="hl"><a class="btn btn-secondary" href="${escAttr(mMap)}" target="_blank" rel="noopener">${svgI('pin')}На карте</a></div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
@@ -1915,8 +1925,16 @@ export async function showPop(bi, si) {
         pkData && (pkData.p || pkData.paid != null || pkData.note)
           ? renderParkBox(ll, pkData, 'Тариф парковки')
           : '';
-      const descTxt = bi.near && pkBox ? `Парковка для: ${bi.near}.` : bi.ds;
-      pop.innerHTML = `<div class="pic">${svgI('pkg', '')}</div><div class="pop-main"><h3>${escH(pkTitle)}</h3><p class="pop-meta"><b>${escH(bi.d)}</b> · <span class="drv">${escH(subMeta)}</span></p>${pkBox}<p class="pop-desc">${escH(descTxt)}</p><div class="hl"><a class="btn btn-secondary" href="${escAttr(gNav)}" target="_blank" rel="noopener">${svgI('car')}Навигатор</a><a class="btn btn-secondary" href="${escAttr(pkUrl)}" target="_blank" rel="noopener">${svgI('pin')}На карте</a></div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
+      const rawDesc = bi.near && pkBox ? `Парковка для: ${bi.near}.` : bi.ds || '';
+      const noteLow = ((pkData && pkData.note) || '').toLowerCase();
+      const descDup =
+        pkBox &&
+        !bi.near &&
+        rawDesc &&
+        (noteLow.includes(rawDesc.toLowerCase()) ||
+          (rawDesc.toLowerCase().includes(pkTitle.toLowerCase()) && (!noteLow || rawDesc.toLowerCase().includes(noteLow))));
+      const descTxt = descDup ? '' : rawDesc;
+      pop.innerHTML = `<div class="pic">${svgI('pkg', '')}</div><div class="pop-main"><h3>${escH(pkTitle)}</h3><p class="pop-meta"><b>${escH(bi.d)}</b> · <span class="drv">${escH(subMeta)}</span></p>${pkBox}${descTxt ? `<p class="pop-desc">${escH(descTxt)}</p>` : ''}<div class="hl"><a class="btn btn-secondary" href="${escAttr(gNav)}" target="_blank" rel="noopener">${svgI('car')}Навигатор</a><a class="btn btn-secondary" href="${escAttr(pkUrl)}" target="_blank" rel="noopener">${svgI('pin')}На карте</a></div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
     }
   } else {
     const b = D.B[bi];
@@ -1939,8 +1957,12 @@ export async function showPop(bi, si) {
     body += renderTicket(s[0], pr, !!(pk || pki), s[3]);
     body += renderParkBox(pk, pki);
     if (d) {
-      body += `<p class="pop-desc">${d[1]}</p>`;
-      if (d[2]) body += `<p class="pop-tip"><b>Интересно:</b> ${d[2]}</p>`;
+      if (d[1]) body += `<p class="pop-desc">${d[1]}</p>`;
+      const tipLbl =
+        isFood || s[3] === 'mnt' || s[3] === 'trn' || s[3] === 'car' || s[3] === 'pln'
+          ? 'Важно:'
+          : 'Интересно:';
+      if (d[2]) body += `<p class="pop-tip"><b>${tipLbl}</b> ${d[2]}</p>`;
     }
     const pkHref =
       (pki && pki.u) ||

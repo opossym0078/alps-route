@@ -549,7 +549,7 @@ export function renderTicket(name, legacyPr, hasPark, icon) {
   if (t) return renderTicketObj(t, icon);
   const pr = String(legacyPr || '').trim();
   if (!pr) return '';
-  if (isFood) {
+  if (isFood && !/^бесплатно\b/i.test(pr)) {
     const m = pr.match(
       /^((?:~|≈)?(?:€|CHF)\s*[\d.,–-]+)(?:\s*\(([^)]+)\))?\s*(на двоих)?(?:\s*\((.+)\))?$/i
     );
