@@ -14,22 +14,28 @@ import {
   ctOfPlace,
   ccForCoord,
   nm,
+  shortN,
   stopsOf,
   ownB,
   liftLabel,
   gm,
   siteHost,
   gSearchU,
-  gDirU,
+  parkShortPrice,
   getParkData,
-  renderTicket,
-  renderTicketObj,
-  renderParkBox,
   vpMapUrl,
-  vpParkUrl,
   vpParkObj
 } from './data.js';
 import { schedDeclutter, cancelDeclutter } from './declutter.js';
+import {
+  animateRoutePlan,
+  cancelRouteAnim,
+  finishRouteAnim,
+  buildDayTimeline,
+  buildSegsTimeline,
+  renderRouteScrub,
+  clearRouteScrubCanvas
+} from './route-anim.js';
 
 const DIR_MAP = { l: 'left', r: 'right', t: 'top', b: 'bottom' };
 const ZI = 12;
@@ -41,8 +47,6 @@ const ANIM_DUR = 0.36;
 const HUB_ICONS = new Set(['trn', 'car', 'bus', 'pln', 'cbl', 'boat', 'shp']);
 const BOAT_COL = () => (DARK() ? '#58c4dc' : '#0e7490');
 
-let _drwId = 0;
-let _drwOff = null;
 let _popSeq = 0;
 let _dotClickSeq = 0;
 let _popW = 0;
@@ -58,6 +62,18 @@ let _lastTrimZoom = null;
 let _lastTopH = null;
 let _lastCardsH = null;
 let _lastEqKey = '';
+
+// Active route context, elevation-synced highlight/scrub state, bounds & route pill metadata registry
+let _activeRouteCtx = null;
+let _hlGrp = null;
+let _hlTrims = [];
+let _hlState = null;
+let _scrubState = null;
+let _dimMode = 'none';
+let _routePills = [];
+let _revealCleanup = null;
+let _schState = null;
+const _viewBoundsByKey = new Map();
 
 // Persistent background route canvas group for Day & End-Leg views
 let _bgRouteGrp = null;
@@ -203,11 +219,12 @@ function hideBgRoutes(map) {
 }
 
 export function resetMapForTrip() {
-  if (_drwOff) {
-    _drwOff();
-    _drwOff = null;
-  }
-  ++_drwId;
+  clearScheduleHighlight();
+  clearProgressiveReveal();
+  clearRouteScrubCanvas();
+  _scrubState = null;
+  clearRouteHighlightState();
+  cancelRouteAnim();
   stopMapAnim(S.map);
   cancelDeclutter();
   hidePop();
@@ -215,6 +232,9 @@ export function resetMapForTrip() {
   _bgRouteGrp = null;
   _bgRouteLines = null;
   _bgRouteColor = null;
+  _activeRouteCtx = null;
+  _routePills = [];
+  _viewBoundsByKey.clear();
   if (S.lyrRoute) S.lyrRoute.clearLayers();
   if (S.lyrSights) S.lyrSights.clearLayers();
   if (S.lyrBases) S.lyrBases.clearLayers();
@@ -230,164 +250,1148 @@ export function trimSegGroup(t) {
   if (!map) return;
   const raw = t.raw;
   const tr = trimEnds(map, raw, map.getZoom(), t.ts || 0, t.te || 0);
-  const cp = sliceTrim(raw, 0, raw.length - 1, tr);
-  const u = cp.length >= 2 ? cp : raw;
+  const a0 = t.a0 != null ? t.a0 : 0;
+  const b0 = t.b0 != null ? t.b0 : raw.length - 1;
+  const cp = sliceTrim(raw, a0, b0, tr);
+  const isFull = a0 === 0 && b0 === raw.length - 1;
+  const u = cp.length >= 2 ? cp : isFull ? raw : [];
   if (t.cas) t.cas.setLatLngs(u);
-  if (t.subs) t.subs.forEach(s => s.pl.setLatLngs(sliceTrim(raw, s.a, s.b, tr)));
+  if (t.subs) {
+    t.subs.forEach(s => {
+      const sp = sliceTrim(raw, s.a, s.b, tr);
+      s.pl.setLatLngs(sp.length >= 2 ? sp : isFull && s.a === 0 && s.b === raw.length - 1 ? raw : []);
+    });
+  }
   if (t.ov) t.ov.setLatLngs(u);
   if (t.pls) t.pls.forEach(pl => pl.setLatLngs(u));
 }
 
 export function retrimRoutes(force = false) {
   const map = S.map;
-  if (!map || !S.TRIMS.length) return;
+  if (!map || (!S.TRIMS.length && !_hlTrims.length)) return;
   const z = map.getZoom();
   if (!force && _lastTrimZoom === z) return;
   _lastTrimZoom = z;
   S.TRIMS.forEach(trimSegGroup);
+  _hlTrims.forEach(trimSegGroup);
 }
 
-export function DRAW(cs, fs, anim = true, ov = null) {
+// Legacy compatibility export; route animation is handled by Canvas engine in route-anim.js
+export function DRAW() {
+  cancelRouteAnim();
+}
+
+function flushStaticCanvas() {
+  const rd = S.rdStatic;
+  if (rd && rd._map && rd._redrawRequest && typeof rd._redraw === 'function') {
+    try {
+      L.Util.cancelAnimFrame(rd._redrawRequest);
+      rd._redraw();
+    } catch (e) {}
+  }
+}
+
+function stageRouteGroup(casL, fgL, ovL, extraL = []) {
+  const grp = L.layerGroup();
+  const layers = [];
+  const origOp = [];
+  const push = l => {
+    if (!l) return;
+    l.addTo(grp);
+    layers.push(l);
+    origOp.push(l.options && l.options.opacity != null ? l.options.opacity : 1);
+  };
+  extraL.forEach(push);
+  casL.forEach(push);
+  fgL.forEach(push);
+  ovL.forEach(push);
+  grp._routeLayers = layers;
+  grp._routeOrigOp = origOp;
+  return grp;
+}
+
+function computeSegMeta(pts, kind, refType, refIdx) {
+  if (!Array.isArray(pts) || pts.length < 2) {
+    return { pathM: 0, diagM: 0, lat: 47, kind, refType, refIdx };
+  }
+  let pathKm = 0;
+  let minLat = pts[0][0];
+  let maxLat = pts[0][0];
+  let minLng = pts[0][1];
+  let maxLng = pts[0][1];
+  for (let i = 1; i < pts.length; i++) {
+    const p = pts[i];
+    pathKm += hv(pts[i - 1], p);
+    if (p[0] < minLat) minLat = p[0];
+    if (p[0] > maxLat) maxLat = p[0];
+    if (p[1] < minLng) minLng = p[1];
+    if (p[1] > maxLng) maxLng = p[1];
+  }
+  const diagKm = hv([minLat, minLng], [maxLat, maxLng]);
+  return {
+    pathM: pathKm * 1000,
+    diagM: diagKm * 1000,
+    lat: (minLat + maxLat) * 0.5,
+    kind,
+    refType,
+    refIdx
+  };
+}
+
+function ptToPolyKm(ll, pts) {
+  if (!ll || !Array.isArray(pts) || !pts.length) return Infinity;
+  if (pts.length === 1) return hv(ll, pts[0]);
+  const cos0 = Math.cos((ll[0] * Math.PI) / 180);
+  const kmPerDeg = 111.195;
+  const px = ll[1] * cos0 * kmPerDeg;
+  const py = ll[0] * kmPerDeg;
+  let best = Infinity;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const ax = a[1] * cos0 * kmPerDeg;
+    const ay = a[0] * kmPerDeg;
+    const bx = b[1] * cos0 * kmPerDeg;
+    const by = b[0] * kmPerDeg;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const den = dx * dx + dy * dy;
+    const t = den > 1e-12 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / den)) : 0;
+    const d = Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+function matchLeglSegIdx(l, segs) {
+  if (!Array.isArray(segs) || !segs.length) return -1;
+  if (segs.length === 1) return 0;
+  let bestIdx = -1;
+  let bestScore = Infinity;
+  for (let i = 0; i < segs.length; i++) {
+    const sg = segs[i];
+    if (!sg || !Array.isArray(sg.p) || sg.p.length < 2) continue;
+    let d = ptToPolyKm(l.ll, sg.p);
+    const k = sg.kind || 'car';
+    const wantBus = l.ico === 'bus';
+    const wantMetro = l.ico === 'metro';
+    const wantRail = !!(l.trn || l.ico === 'trn');
+    const modeMatch =
+      (wantBus && k === 'bus') ||
+      (wantMetro && k === 'metro') ||
+      (wantRail && (k === 'rail' || k === 'metro')) ||
+      (!wantBus && !wantMetro && !wantRail && k === 'car');
+    if (!modeMatch) d += 0.08;
+    if (d < bestScore) {
+      bestScore = d;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+function resolveElevSegForPill(activeKey, meta, pillLl) {
+  if (!activeKey || !meta) return -1;
+  // End-Leg 8.02 card scopes its elevation chart to the single 100E bus segment (index 0)
+  if (activeKey === '8.02' && !S.DAY && S.LEGM === D.B.length) return 0;
+
+  const E = D.ELEV && D.ELEV[activeKey];
+  const segs = E && Array.isArray(E.segs) ? E.segs : null;
+  if (!segs || !segs.length) return -1;
+  if (segs.length === 1) return 0;
+
+  const planSteps = (_activeRouteCtx && _activeRouteCtx.plan && _activeRouteCtx.plan.steps) || [];
+  const candidates = [];
+
+  for (let si = 0; si < segs.length; si++) {
+    const seg = segs[si];
+    const ti = seg && Array.isArray(seg.ti) && seg.ti.length >= 2 ? seg.ti : null;
+    if (!ti) continue;
+    const a = Math.min(ti[0], ti[1]);
+    const b = Math.max(ti[0], ti[1]);
+    let matched = false;
+    let bestD = Infinity;
+    for (let k = 0; k < planSteps.length; k++) {
+      const s = planSteps[k];
+      if (s.stepIdx < a || s.stepIdx > b) continue;
+      if (s.refType === meta.refType && s.refIdx === meta.refIdx) {
+        matched = true;
+        if (pillLl && Array.isArray(s.raw) && s.hi > s.lo) {
+          const d = ptToPolyKm(pillLl, s.raw.slice(s.lo, s.hi + 1));
+          if (d < bestD) bestD = d;
+        }
+      }
+    }
+    if (matched) candidates.push({ si, ti: [a, b], d: bestD });
+  }
+
+  if (candidates.length === 1) return candidates[0].si;
+
+  if (candidates.length > 1) {
+    let minD = Infinity;
+    for (let i = 0; i < candidates.length; i++) {
+      if (candidates[i].d < minD) minD = candidates[i].d;
+    }
+    const tied = candidates.filter(c => Math.abs(c.d - minD) <= 0.05);
+    if (tied.length > 1 && _hlState && _hlState.key === activeKey) {
+      const curPos = tied.findIndex(
+        c => c.ti[0] === _hlState.range[0] && c.ti[1] === _hlState.range[1]
+      );
+      if (curPos >= 0) return tied[(curPos + 1) % tied.length].si;
+    }
+    return tied.length ? tied[0].si : candidates[0].si;
+  }
+
+  // Geographic fallback when pill has no direct ref match
+  if (pillLl && planSteps.length) {
+    let bestSi = 0;
+    let bestD = Infinity;
+    for (let si = 0; si < segs.length; si++) {
+      const ti = segs[si] && segs[si].ti;
+      if (!Array.isArray(ti) || ti.length < 2) continue;
+      const a = Math.min(ti[0], ti[1]);
+      const b = Math.max(ti[0], ti[1]);
+      for (let k = 0; k < planSteps.length; k++) {
+        const s = planSteps[k];
+        if (s.stepIdx < a || s.stepIdx > b || !Array.isArray(s.raw) || s.hi <= s.lo) continue;
+        const d = ptToPolyKm(pillLl, s.raw.slice(s.lo, s.hi + 1));
+        if (d < bestD) {
+          bestD = d;
+          bestSi = si;
+        }
+      }
+    }
+    return bestSi;
+  }
+
+  return 0;
+}
+
+function registerRoutePill(tt, meta, pillLl = null) {
+  if (!tt || !meta) return tt;
+  tt._segMeta = meta;
+  tt._segForceShow = false;
+  const el = tt.getElement && tt.getElement();
+  if (el) {
+    el._segMeta = meta;
+    el._segForceShow = false;
+    const stopProp = e => L.DomEvent.stopPropagation(e);
+    el.addEventListener('mousedown', stopProp);
+    el.addEventListener('pointerdown', stopProp);
+    el.addEventListener('touchstart', stopProp, { passive: true });
+    el.addEventListener('dblclick', stopProp);
+    el.addEventListener('click', e => {
+      L.DomEvent.stop(e);
+      const activeKey = _activeRouteCtx && _activeRouteCtx.key;
+      if (!activeKey) return;
+      const segIdx = resolveElevSegForPill(activeKey, meta, pillLl || (tt.getLatLng && [tt.getLatLng().lat, tt.getLatLng().lng]));
+      if (segIdx < 0) return;
+      hidePop();
+      window.dispatchEvent(new CustomEvent('eurotour:elev-zoom', { detail: { key: activeKey, segIdx } }));
+    });
+  }
+  _routePills.push(tt);
+  return tt;
+}
+
+// Progressive route-synchronized marker & pill reveal (GPU-only .mk-wait / .mk-pop)
+function clearProgressiveReveal() {
+  if (typeof _revealCleanup === 'function') {
+    const fn = _revealCleanup;
+    _revealCleanup = null;
+    fn();
+  }
+}
+
+function projectPointToStep(ll, step) {
+  if (!ll || !step || !Array.isArray(step.raw) || step.hi <= step.lo) return null;
+  const { raw, lo, hi, rev } = step;
+  const cos0 = Math.cos((ll[0] * Math.PI) / 180);
+  const kmPerDeg = 111.195;
+  const px = ll[1] * cos0 * kmPerDeg;
+  const py = ll[0] * kmPerDeg;
+
+  const count = hi - lo + 1;
+  let totalKm = 0;
+  let bestD = Infinity;
+  let bestCum = 0;
+  let earlyD = Infinity;
+  let earlyCum = -1;
+
+  const pt0 = raw[rev ? hi : lo];
+  let ax = pt0[1] * cos0 * kmPerDeg;
+  let ay = pt0[0] * kmPerDeg;
+
+  for (let k = 1; k < count; k++) {
+    const cur = raw[rev ? hi - k : lo + k];
+    const bx = cur[1] * cos0 * kmPerDeg;
+    const by = cur[0] * kmPerDeg;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const segLen = Math.hypot(dx, dy);
+    const den = dx * dx + dy * dy;
+    const t = den > 1e-12 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / den)) : 0;
+    const d = Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+    const cumHere = totalKm + t * segLen;
+
+    if (d < bestD) {
+      bestD = d;
+      bestCum = cumHere;
+    }
+    if (d <= 0.12) {
+      if (earlyCum < 0 || (cumHere - earlyCum <= 0.4 && d < earlyD)) {
+        earlyD = d;
+        earlyCum = cumHere;
+      }
+    }
+
+    totalKm += segLen;
+    ax = bx;
+    ay = by;
+  }
+
+  const useEarly = earlyCum >= 0;
+  const chosenD = useEarly ? earlyD : bestD;
+  const chosenCum = useEarly ? earlyCum : bestCum;
+  const frac = totalKm > 1e-6 ? Math.max(0, Math.min(1, chosenCum / totalKm)) : 0;
+  return { dKm: chosenD, frac };
+}
+
+function computeRevealT(item, planSteps, spanByIdx) {
+  if (item.isOrigin) return 0;
+  if (item.isDest) return 0.98;
+
+  // Route pills reveal cleanly as their owning chronological step completes
+  if (item.pillMeta) {
+    const meta = item.pillMeta;
+    let bestSpan = null;
+    let bestD = Infinity;
+    for (let i = 0; i < planSteps.length; i++) {
+      const s = planSteps[i];
+      if (s.refType !== meta.refType || s.refIdx !== meta.refIdx) continue;
+      const sp = spanByIdx.get(s.stepIdx);
+      if (!sp) continue;
+      if (!item.ll) {
+        bestSpan = sp;
+        break;
+      }
+      const proj = projectPointToStep(item.ll, s);
+      const d = proj ? proj.dKm : Infinity;
+      if (!bestSpan || d + 0.05 < bestD) {
+        bestD = d;
+        bestSpan = sp;
+      }
+    }
+    if (bestSpan) {
+      return Math.min(0.98, Math.max(0.02, bestSpan.t1));
+    }
+  }
+
+  if (!item.ll || !planSteps.length) return 0.02;
+
+  let tier1 = null;
+  let tier2 = null;
+  let fallback = null;
+
+  for (let i = 0; i < planSteps.length; i++) {
+    const s = planSteps[i];
+    const sp = spanByIdx.get(s.stepIdx);
+    if (!sp) continue;
+    const proj = projectPointToStep(item.ll, s);
+    if (!proj) continue;
+    if (!tier1 && proj.dKm <= 0.12) {
+      tier1 = { sp, frac: proj.frac };
+      break;
+    }
+    if (!tier2 && proj.dKm <= 0.35) {
+      tier2 = { sp, frac: proj.frac };
+    }
+    if (!fallback || proj.dKm < fallback.dKm) {
+      fallback = { sp, frac: proj.frac, dKm: proj.dKm };
+    }
+  }
+
+  const pick = tier1 || tier2 || fallback;
+  if (!pick) return 0.02;
+  const t = pick.sp.t0 + (pick.sp.t1 - pick.sp.t0) * pick.frac;
+  return Math.max(0.015, Math.min(0.985, t));
+}
+
+function collectItemEls(item) {
+  const out = [];
+  const layer = item && item.layer;
+  if (!layer) return out;
+  const el = typeof layer.getElement === 'function' ? layer.getElement() : null;
+  if (el) out.push(el);
+  const tt = typeof layer.getTooltip === 'function' ? layer.getTooltip() : null;
+  const tel = tt && typeof tt.getElement === 'function' ? tt.getElement() : null;
+  if (tel && tel !== el) out.push(tel);
+  return out;
+}
+
+function setupProgressiveReveal(items, plan) {
+  clearProgressiveReveal();
+  const planSteps = (plan && Array.isArray(plan.steps) && plan.steps) || [];
+  if (!items.length || !planSteps.length) return null;
+
+  const hiddenEls = new Set();
+  let sorted = [];
+  let cursor = 0;
+
+  const revealItem = (item, pop) => {
+    if (!item || item._revealed) return;
+    item._revealed = true;
+    const els = collectItemEls(item);
+    for (let i = 0; i < els.length; i++) {
+      const el = els[i];
+      el.classList.remove('mk-wait');
+      hiddenEls.delete(el);
+      if (pop && !RM()) el.classList.add('mk-pop');
+    }
+  };
+
+  const revealAll = () => {
+    for (let i = 0; i < items.length; i++) revealItem(items[i], false);
+    hiddenEls.forEach(el => el.classList.remove('mk-wait'));
+    hiddenEls.clear();
+    sorted = [];
+    cursor = 0;
+  };
+
+  const cleanup = () => {
+    revealAll();
+  };
+  _revealCleanup = cleanup;
+
+  return st => {
+    if (!st) return;
+    if (st.phase === 'prepare') {
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (it.isOrigin) continue;
+        const els = collectItemEls(it);
+        for (let j = 0; j < els.length; j++) {
+          const el = els[j];
+          el.classList.remove('mk-pop');
+          el.classList.add('mk-wait');
+          hiddenEls.add(el);
+        }
+      }
+      return;
+    }
+    if (st.phase === 'start') {
+      const spans = Array.isArray(st.stepSpans) ? st.stepSpans : [];
+      const spanByIdx = new Map();
+      for (let i = 0; i < spans.length; i++) spanByIdx.set(spans[i].stepIdx, spans[i]);
+      sorted = [];
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (it.isOrigin || it._revealed) continue;
+        it._tReveal = computeRevealT(it, planSteps, spanByIdx);
+        sorted.push(it);
+      }
+      sorted.sort((a, b) => a._tReveal - b._tReveal);
+      cursor = 0;
+      while (cursor < sorted.length && sorted[cursor]._tReveal <= 0) {
+        revealItem(sorted[cursor], false);
+        cursor++;
+      }
+      return;
+    }
+    if (st.phase === 'frame') {
+      const p = st.progress;
+      while (cursor < sorted.length && p >= sorted[cursor]._tReveal) {
+        revealItem(sorted[cursor], true);
+        cursor++;
+      }
+      return;
+    }
+    if (st.phase === 'end' || st.phase === 'cancel') {
+      if (_revealCleanup === cleanup) _revealCleanup = null;
+      revealAll();
+    }
+  };
+}
+
+// Interactive schedule scroll-sync: emphasize active time-slot markers & optional leg segment on the map
+function normSch(s) {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/[«»"'()[\]·•—–-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function tagMarkerNames(m, names) {
+  if (!m || !Array.isArray(names)) return m;
+  const out = [];
+  for (let i = 0; i < names.length; i++) {
+    const n = normSch(names[i]);
+    if (n && !out.includes(n)) out.push(n);
+  }
+  m._schNames = out;
+  return m;
+}
+
+function markerSearchNames(m) {
+  if (Array.isArray(m._schNames) && m._schNames.length) return m._schNames;
+  const tt = typeof m.getTooltip === 'function' ? m.getTooltip() : null;
+  const raw = tt && typeof tt.getContent === 'function' ? tt.getContent() : '';
+  if (typeof raw === 'string' && raw) {
+    const plain = normSch(raw.replace(/<[^>]*>/g, ' '));
+    if (plain) return [plain];
+  }
+  return [];
+}
+
+function matchScheduleLegTi(dayKey, legText) {
+  if (!dayKey || !legText || !D.ELEV || !D.ELEV[dayKey]) return null;
+  const segs = D.ELEV[dayKey].segs;
+  if (!Array.isArray(segs) || !segs.length) return null;
+
+  const normTxt = normSch(legText);
+  if (!normTxt) return null;
+  const kmM = String(legText).match(/(\d+(?:[.,]\d+)?)\s*км/i);
+  const wantKm = kmM ? parseFloat(kmM[1].replace(',', '.')) : null;
+  const codeMatches = [...normTxt.matchAll(/\b(tgv|railjet|rjx?|ice|ic\d*|rer\s*[a-e]|s\d+|u\d+|m\d+|t\d+|100e)\b/gi)].map(
+    x => x[1].replace(/\s+/g, '')
+  );
+  let wantMode = null;
+  if (/канат|гондол|фуникул|подъем|подъём|lift|cable|bahn/i.test(legText)) wantMode = 'lift';
+  else if (/паром|корабл|катер|теплоход|boat|ferry/i.test(legText)) wantMode = 'boat';
+  else if (/метро|metro|\bu\d|\bm\d/i.test(legText)) wantMode = 'metro';
+  else if (/автобус|bus|100e|шаттл/i.test(legText)) wantMode = 'bus';
+  else if (/поезд|электрич|tgv|railjet|rer|\bs\d/i.test(legText)) wantMode = 'rail';
+  else if (/пешк|прогулк|тропа|walk/i.test(legText)) wantMode = 'walk';
+  else if (/авто|машин|рул|переезд|трасс|перевал/i.test(legText)) wantMode = 'car';
+
+  let bestTi = null;
+  let bestScore = 0;
+
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    if (!seg || !Array.isArray(seg.ti) || seg.ti.length < 2) continue;
+    let score = 0;
+    const sn = normSch(seg.n || '');
+    if (sn && (sn.includes(normTxt) || normTxt.includes(sn))) {
+      score += 8;
+    } else if (sn) {
+      const words = sn.split(' ').filter(w => w.length >= 4);
+      let hits = 0;
+      for (let w = 0; w < words.length; w++) {
+        if (normTxt.includes(words[w])) hits++;
+      }
+      if (hits) score += Math.min(6, hits * 2.5);
+    }
+    if (codeMatches.length && sn) {
+      const snCompact = sn.replace(/\s+/g, '');
+      for (let c = 0; c < codeMatches.length; c++) {
+        if (snCompact.includes(codeMatches[c])) score += 7;
+      }
+    }
+    if (wantKm != null && seg.d > 0) {
+      const rel = Math.abs(seg.d - wantKm) / Math.max(wantKm, 1);
+      if (rel <= 0.12) score += 6;
+      else if (rel <= 0.22) score += 3.5;
+    }
+    if (wantMode && seg.m === wantMode) {
+      score += 2;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestTi = [seg.ti[0], seg.ti[1]];
+    }
+  }
+
+  return bestScore >= 4.5 ? bestTi : null;
+}
+
+function panToScheduleMarkers(matched) {
   const map = S.map;
-  if (!map) return;
-  if (_drwOff) {
-    _drwOff();
-    _drwOff = null;
+  if (!map || !matched.length) return;
+  const pts = [];
+  for (let i = 0; i < matched.length; i++) {
+    const ll = matched[i].getLatLng && matched[i].getLatLng();
+    if (ll) pts.push([ll.lat, ll.lng]);
   }
-  if (typeof fs === 'boolean') {
-    anim = fs;
-    fs = null;
-  }
-  if (!fs && Array.isArray(cs) && cs.length > 1) {
-    fs = cs.slice(1);
-    cs = cs.slice(0, 1);
-  }
-  cs = (cs || []).filter(p => p && p._path);
-  fs = (fs || []).filter(p => p && p._path);
-  ov = (ov || []).filter(p => p && p._path);
-  const all = [...cs, ...fs, ...ov];
-  const id = ++_drwId;
-  if (!all.length) return;
-  if (!anim || !S.FLY_ANIM || RM()) {
-    retrimRoutes();
-    all.forEach(p => p._path.classList.remove('drw-h'));
+  if (!pts.length) return;
+
+  layout();
+  const wide = WIDE();
+  stopMapAnim(map);
+  if (pts.length === 1) {
+    if (!_mcRect) _mcRect = map.getContainer().getBoundingClientRect();
+    const z = Math.max(map.getZoom(), 13);
+    const cx = wide ? (S.SW + innerWidth) / 2 : innerWidth / 2;
+    const cy = wide ? (S.topH + innerHeight) / 2 : S.topH + (innerHeight - S.topH) * 0.28;
+    const p = map
+      .project(pts[0], z)
+      .subtract([cx - _mcRect.left - _mcRect.width / 2, cy - _mcRect.top - _mcRect.height / 2]);
+    map.setView(map.unproject(p, z), z, { animate: !RM(), duration: ANIM_DUR });
     return;
   }
-  let done = 0;
-  let tm1 = null;
-  let tm2 = null;
-  const finTms = [];
-  const cleanup = () => {
-    clearTimeout(tm1);
-    clearTimeout(tm2);
-    finTms.forEach(clearTimeout);
-    map.off('moveend', onMove);
-    map.off('zoomstart', finishNow);
+
+  const bb = L.latLngBounds(pts);
+  if (!bb.isValid()) return;
+  const o = {
+    paddingTopLeft: [(wide ? 44 : 36) + S.SW, S.topH + 40],
+    paddingBottomRight: [40, wide ? 40 : Math.round(innerHeight * 0.48)],
+    maxZoom: 15
   };
-  const finishNow = () => {
-    all.forEach(p => {
-      const e = p._path;
-      if (!e) return;
-      e.style.transition = '';
-      e.style.strokeDasharray = '';
-      e.style.strokeDashoffset = '';
-      e.classList.remove('drw-h');
+  if (RM()) map.fitBounds(bb, { ...o, animate: false });
+  else map.fitBounds(bb, { ...o, animate: true, duration: ANIM_DUR });
+}
+
+export function clearScheduleHighlight() {
+  if (!_schState) return;
+  const st = _schState;
+  _schState = null;
+
+  st.origZ.forEach((origZ, m) => {
+    if (m && typeof m.setZIndexOffset === 'function') {
+      try {
+        m.setZIndexOffset(origZ);
+      } catch (e) {}
+    }
+  });
+  st.touchedEls.forEach(el => {
+    if (el && el.classList) {
+      el.classList.remove('mk-sch-hi', 'mk-sch-dim');
+    }
+  });
+  st.forcedTips.forEach((prevForce, tt) => {
+    if (!tt) return;
+    tt._segForceShow = prevForce;
+    const el = tt.getElement && tt.getElement();
+    if (el) el._segForceShow = prevForce;
+  });
+  if (st.routeHl) {
+    highlightTimelineRange(null, null);
+  }
+  schedDeclutter(0);
+}
+
+export function highlightScheduleTargets(dayKey, opts = {}) {
+  if (!S.map) return;
+  const places = Array.isArray(opts.places) ? opts.places : [];
+  const legText = typeof opts.legText === 'string' ? opts.legText.trim() : '';
+  const wantPan = !!opts.pan;
+
+  const want = [];
+  for (let i = 0; i < places.length; i++) {
+    const n = normSch(places[i]);
+    if (n.length >= 2 && !want.includes(n)) want.push(n);
+  }
+
+  const sig = `${dayKey || ''}|${want.join(',')}|${legText}`;
+  if (_schState && _schState.sig === sig && !wantPan) return;
+
+  // Finish any in-flight route entry animation so all markers are revealed before emphasis
+  finishRouteAnim();
+
+  const allMarkers = [];
+  const collect = grp => {
+    if (!grp || typeof grp.eachLayer !== 'function') return;
+    grp.eachLayer(l => {
+      if (!l || typeof l.getLatLng !== 'function' || typeof l.getElement !== 'function') return;
+      if (l instanceof L.Tooltip) return;
+      const el = l.getElement();
+      if (!el || !el.classList || !el.classList.contains('leaflet-marker-icon')) return;
+      allMarkers.push(l);
     });
-    cleanup();
   };
-  const run = () => {
-    if (done || id !== _drwId) return;
-    done = 1;
-    clearTimeout(tm2);
-    map.off('moveend', onMove);
-    retrimRoutes();
-    requestAnimationFrame(() => {
-      if (id !== _drwId) return;
-      const Ec = cs.map(p => p._path).filter(e => e && e.isConnected);
-      const Ef = fs.map(p => p._path).filter(e => e && e.isConnected);
-      if (!Ec.length && !Ef.length) return;
-      const D_MS = 740;
-      const jobs = [];
-      const zeroEls = [];
-      const prepSeq = E => {
-        if (!E.length) return;
-        const lens = E.map(e => e.getTotalLength());
-        const nz = [];
-        E.forEach((e, i) => {
-          if (lens[i] > 0.5) nz.push({ e, n: lens[i] + 2 });
-          else zeroEls.push(e);
-        });
-        if (!nz.length) return;
-        if (nz.length === 1) {
-          jobs.push({ e: nz[0].e, n: nz[0].n, del: 0, dur: D_MS, ease: 'cubic-bezier(.25,.1,.25,1)' });
-          return;
+  collect(S.lyrSights);
+  collect(S.lyrBases);
+  collect(S.lyrView);
+
+  const matched = [];
+  if (want.length) {
+    for (let i = 0; i < allMarkers.length; i++) {
+      const m = allMarkers[i];
+      const names = markerSearchNames(m);
+      if (!names.length) continue;
+      let hit = false;
+      for (let a = 0; a < want.length && !hit; a++) {
+        const w = want[a];
+        for (let b = 0; b < names.length; b++) {
+          const mn = names[b];
+          if (mn === w || (Math.min(mn.length, w.length) >= 4 && (mn.includes(w) || w.includes(mn)))) {
+            hit = true;
+            break;
+          }
         }
-        const T = nz.reduce((a, v) => a + v.n, 0) || 1;
-        let c = 0;
-        nz.forEach(item => {
-          jobs.push({
-            e: item.e,
-            n: item.n,
-            del: Math.round((D_MS * c) / T),
-            dur: Math.max(1, Math.round((D_MS * item.n) / T)),
-            ease: 'linear'
-          });
-          c += item.n;
-        });
-      };
-      prepSeq(Ec);
-      prepSeq(Ef);
-      zeroEls.forEach(e => e.classList.remove('drw-h'));
-      if (jobs.length) {
-        // Batch all initial stroke writes, force ONE reflow, then reveal & start transitions
-        jobs.forEach(({ e, n }) => {
-          e.style.transition = 'none';
-          e.style.strokeDasharray = n + ' ' + n;
-          e.style.strokeDashoffset = n;
-        });
-        jobs[0].e.getBoundingClientRect();
-        jobs.forEach(({ e }) => e.classList.remove('drw-h'));
-        requestAnimationFrame(() => {
-          if (id !== _drwId) return;
-          jobs.forEach(({ e, del, dur, ease }) => {
-            e.style.transition = `stroke-dashoffset ${dur}ms ${ease} ${del}ms`;
-            e.style.strokeDashoffset = '0';
-          });
-        });
-        let maxEnd = 0;
-        jobs.forEach(({ del, dur }) => {
-          if (del + dur > maxEnd) maxEnd = del + dur;
-        });
-        finTms.push(
-          setTimeout(() => {
-            jobs.forEach(({ e }) => {
-              if (e.isConnected) {
-                e.style.transition = '';
-                e.style.strokeDasharray = '';
-                e.style.strokeDashoffset = '';
-              }
-            });
-          }, maxEnd + 120)
-        );
       }
-      if (ov.length) {
-        const Eo = ov.map(p => p._path).filter(e => e && e.isConnected);
-        finTms.push(
-          setTimeout(() => {
-            Eo.forEach(e => e.isConnected && e.classList.remove('drw-h'));
-          }, D_MS + 40)
-        );
+      if (hit) matched.push(m);
+    }
+  }
+
+  const legTi =
+    legText && dayKey && _activeRouteCtx && _activeRouteCtx.key === dayKey
+      ? matchScheduleLegTi(dayKey, legText)
+      : null;
+
+  if (!matched.length && !legTi) {
+    clearScheduleHighlight();
+    return;
+  }
+
+  // Reset previous schedule highlight cleanly before applying new target set
+  const hadRouteHl = !!(_schState && _schState.routeHl);
+  if (_schState) {
+    const prev = _schState;
+    _schState = null;
+    prev.origZ.forEach((origZ, m) => {
+      if (m && typeof m.setZIndexOffset === 'function') {
+        try {
+          m.setZIndexOffset(origZ);
+        } catch (e) {}
       }
-      map.once('zoomstart', finishNow);
     });
+    prev.touchedEls.forEach(el => {
+      if (el && el.classList) el.classList.remove('mk-sch-hi', 'mk-sch-dim');
+    });
+    prev.forcedTips.forEach((prevForce, tt) => {
+      if (!tt) return;
+      tt._segForceShow = prevForce;
+      const el = tt.getElement && tt.getElement();
+      if (el) el._segForceShow = prevForce;
+    });
+  }
+
+  const matchedSet = new Set(matched);
+  const origZ = new Map();
+  const touchedEls = new Set();
+  const forcedTips = new Map();
+
+  if (matched.length) {
+    for (let i = 0; i < allMarkers.length; i++) {
+      const m = allMarkers[i];
+      const el = m.getElement();
+      if (!el) continue;
+      const tt = typeof m.getTooltip === 'function' ? m.getTooltip() : null;
+      const tel = tt && typeof tt.getElement === 'function' ? tt.getElement() : null;
+
+      if (matchedSet.has(m)) {
+        const baseZ = (m.options && m.options.zIndexOffset) || 0;
+        origZ.set(m, baseZ);
+        if (typeof m.setZIndexOffset === 'function') m.setZIndexOffset(baseZ + 1000);
+        el.classList.remove('mk-wait', 'mk-pop', 'mk-sch-dim');
+        el.classList.add('mk-sch-hi');
+        touchedEls.add(el);
+        if (tt && tel) {
+          forcedTips.set(tt, !!tt._segForceShow);
+          tt._segForceShow = true;
+          tel._segForceShow = true;
+          tel.classList.remove('mk-wait', 'mk-pop', 'mk-sch-dim');
+          tel.classList.add('mk-sch-hi');
+          touchedEls.add(tel);
+        }
+      } else {
+        el.classList.remove('mk-sch-hi');
+        el.classList.add('mk-sch-dim');
+        touchedEls.add(el);
+        if (tel) {
+          tel.classList.remove('mk-sch-hi');
+          tel.classList.add('mk-sch-dim');
+          touchedEls.add(tel);
+        }
+      }
+    }
+  }
+
+  let routeHl = false;
+  if (legTi) {
+    highlightTimelineRange(dayKey, legTi);
+    routeHl = true;
+  } else if (hadRouteHl) {
+    highlightTimelineRange(null, null);
+  }
+
+  _schState = { sig, key: dayKey || null, origZ, touchedEls, forcedTips, routeHl };
+  schedDeclutter(0);
+
+  if (wantPan && matched.length) {
+    panToScheduleMarkers(matched);
+  }
+}
+
+function setForcedRoutePills(hlRefs) {
+  let changed = false;
+  for (let i = 0; i < _routePills.length; i++) {
+    const tt = _routePills[i];
+    const meta = tt._segMeta;
+    const force = !!(hlRefs && meta && hlRefs.has(`${meta.refType}:${meta.refIdx}`));
+    if (!!tt._segForceShow !== force) {
+      tt._segForceShow = force;
+      const el = tt.getElement && tt.getElement();
+      if (el) {
+        el._segForceShow = force;
+        el.style.display = force ? 'flex' : '';
+      }
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function applyRouteDim(mode, force = false) {
+  if (_dimMode === mode && !force) return false;
+  _dimMode = mode;
+  const baseScale = mode === 'hl' ? 0.24 : mode === 'scrub-full' ? 0.22 : mode === 'scrub-zoom' ? 0.16 : 1;
+  const hlScale = mode === 'scrub-zoom' ? 0.38 : mode === 'scrub-full' ? 0 : 1;
+
+  if (_activeRouteCtx) {
+    const { layers, origOp } = _activeRouteCtx;
+    for (let i = 0; i < layers.length; i++) {
+      layers[i].setStyle({ opacity: origOp[i] * baseScale });
+    }
+  }
+  if (_hlGrp && _hlGrp._routeLayers) {
+    const hLayers = _hlGrp._routeLayers;
+    const hOrig = _hlGrp._routeOrigOp;
+    for (let i = 0; i < hLayers.length; i++) {
+      hLayers[i].setStyle({ opacity: hOrig[i] * hlScale });
+    }
+  }
+  return true;
+}
+
+function clearRouteHighlightState() {
+  if (_hlGrp && S.lyrRoute && S.lyrRoute.hasLayer(_hlGrp)) {
+    S.lyrRoute.removeLayer(_hlGrp);
+  }
+  _hlGrp = null;
+  _hlTrims = [];
+  _hlState = null;
+  _dimMode = 'none';
+}
+
+function buildHighlightPolylines(step, zoom, rOpt, hlCas, hlFg, hlOv, hlTrims) {
+  const { raw, lo, hi, tsPx, tePx, style } = step;
+  if (!Array.isArray(raw) || hi <= lo || !S.map) return;
+  const tr = trimEnds(S.map, raw, zoom, tsPx, tePx);
+  const cp = sliceTrim(raw, lo, hi, tr);
+  const isFull = lo === 0 && hi === raw.length - 1;
+  const u = cp.length >= 2 ? cp : isFull ? raw : [];
+  if (u.length < 2) return;
+
+  const cas = L.polyline(u, {
+    ...rOpt,
+    color: CAS(),
+    weight: style.casW + 2,
+    opacity: Math.min(1, style.casOp + 0.12),
+    interactive: false,
+    lineJoin: 'round',
+    lineCap: 'round'
+  });
+  hlCas.push(cas);
+
+  const dashStr = style.dash ? style.dash.join(' ') : null;
+  const subs = [];
+  const pushRun = (rA, rB, rCol) => {
+    const sp = sliceTrim(raw, rA, rB, tr);
+    const pts = sp.length >= 2 ? sp : isFull && rA === 0 && rB === raw.length - 1 ? raw : [];
+    if (pts.length < 2) return;
+    const pl = L.polyline(pts, {
+      ...rOpt,
+      color: rCol,
+      weight: style.fgW + 1.2,
+      opacity: 1,
+      dashArray: dashStr,
+      interactive: false,
+      lineJoin: 'round',
+      lineCap: 'round'
+    });
+    hlFg.push(pl);
+    subs.push({ a: rA, b: rB, pl });
   };
-  const onMove = () => run();
-  _drwOff = cleanup;
-  tm1 = setTimeout(() => {
-    if (id !== _drwId) return;
-    map.once('moveend', onMove);
-    tm2 = setTimeout(run, 650);
-  }, 20);
+
+  let rCol = style.colorForEdge(lo);
+  let rA = lo;
+  for (let e = lo + 1; e < hi; e++) {
+    const c = style.colorForEdge(e);
+    if (c !== rCol) {
+      pushRun(rA, e, rCol);
+      rCol = c;
+      rA = e;
+    }
+  }
+  pushRun(rA, hi, rCol);
+
+  let ov = null;
+  if (style.ov) {
+    ov = L.polyline(u, {
+      ...rOpt,
+      color: style.ov.color(),
+      weight: style.ov.w + 0.2,
+      opacity: 0.85,
+      dashArray: style.ov.dash ? style.ov.dash.join(' ') : null,
+      interactive: false,
+      lineJoin: 'round',
+      lineCap: 'round'
+    });
+    hlOv.push(ov);
+  } else if (style.dot) {
+    ov = L.polyline(u, {
+      ...rOpt,
+      color: style.dot.color(),
+      weight: style.dot.w + 1,
+      opacity: 1,
+      dashArray: style.dot.dash ? style.dot.dash.join(' ') : null,
+      interactive: false,
+      lineJoin: 'round',
+      lineCap: 'round'
+    });
+    hlOv.push(ov);
+  }
+
+  if (tsPx || tePx) {
+    hlTrims.push({ raw, a0: lo, b0: hi, cas, subs, ov, ts: tsPx, te: tePx });
+  }
+}
+
+export function highlightTimelineRange(key, tiRange) {
+  const clearReq = !Array.isArray(tiRange) || tiRange.length < 2;
+  if (clearReq) {
+    if (key != null && _hlState && _hlState.key !== key) return;
+    const hadHl = !!(_hlGrp || _hlState || _dimMode !== 'none');
+    if (_hlGrp && S.lyrRoute && S.lyrRoute.hasLayer(_hlGrp)) {
+      S.lyrRoute.removeLayer(_hlGrp);
+    }
+    _hlGrp = null;
+    _hlTrims = [];
+    _hlState = null;
+    if (!_scrubState) {
+      applyRouteDim('none', true);
+    }
+    const pillsChanged = !_scrubState ? setForcedRoutePills(null) : false;
+    if (hadHl) flushStaticCanvas();
+    if (pillsChanged) schedDeclutter(0);
+    return;
+  }
+
+  if (!_activeRouteCtx || !S.map || !S.lyrRoute || !S.rdStatic) return;
+  if (key != null && _activeRouteCtx.key !== key) return;
+
+  const rawA = Math.trunc(Number(tiRange[0]));
+  const rawB = Math.trunc(Number(tiRange[1]));
+  if (!Number.isFinite(rawA) || !Number.isFinite(rawB)) return;
+  const startIdx = Math.min(rawA, rawB);
+  const endIdx = Math.max(rawA, rawB);
+
+  if (
+    _hlState &&
+    _hlState.key === _activeRouteCtx.key &&
+    _hlState.range[0] === startIdx &&
+    _hlState.range[1] === endIdx
+  ) {
+    return;
+  }
+
+  // If full-day scrub (scopeTi == null) is actively painting, only surface pills without drawing _hlGrp on top
+  if (_scrubState && !_scrubState.scopeTi && _scrubState.key === _activeRouteCtx.key) {
+    const hlRefs = new Set();
+    const steps = (_activeRouteCtx.plan && _activeRouteCtx.plan.steps) || [];
+    for (let i = 0; i < steps.length; i++) {
+      const s = steps[i];
+      if (s.stepIdx >= startIdx && s.stepIdx <= endIdx && s.refType && s.refIdx >= 0) {
+        hlRefs.add(`${s.refType}:${s.refIdx}`);
+      }
+    }
+    if (setForcedRoutePills(hlRefs)) schedDeclutter(0);
+    return;
+  }
+
+  // Finish & commit any in-flight route drawing animation before applying Canvas highlight
+  finishRouteAnim();
+  if (!S.lyrRoute.hasLayer(_activeRouteCtx.routeGrp)) {
+    _activeRouteCtx.routeGrp.addTo(S.lyrRoute);
+    retrimRoutes(true);
+  }
+
+  if (_hlGrp && S.lyrRoute.hasLayer(_hlGrp)) {
+    S.lyrRoute.removeLayer(_hlGrp);
+  }
+  _hlGrp = null;
+  _hlTrims = [];
+
+  const zoom = S.map.getZoom();
+  const rOpt = { renderer: S.rdStatic };
+  const hlCas = [];
+  const hlFg = [];
+  const hlOv = [];
+  const hlRefs = new Set();
+  const seenSpans = new Set();
+
+  const steps = (_activeRouteCtx.plan && _activeRouteCtx.plan.steps) || [];
+  for (let i = 0; i < steps.length; i++) {
+    const s = steps[i];
+    if (s.stepIdx < startIdx || s.stepIdx > endIdx) continue;
+    if (s.refType && s.refIdx >= 0) hlRefs.add(`${s.refType}:${s.refIdx}`);
+    const spanKey = `${s.refType}:${s.refIdx}:${s.lo}:${s.hi}`;
+    if (seenSpans.has(spanKey)) continue;
+    seenSpans.add(spanKey);
+    buildHighlightPolylines(s, zoom, rOpt, hlCas, hlFg, hlOv, _hlTrims);
+  }
+
+  _hlGrp = stageRouteGroup(hlCas, hlFg, hlOv);
+  _hlGrp.addTo(S.lyrRoute);
+  _hlState = { key: _activeRouteCtx.key, range: [startIdx, endIdx], hlRefs };
+
+  const targetMode = _scrubState && _scrubState.scopeTi ? 'scrub-zoom' : 'hl';
+  applyRouteDim(targetMode, true);
+  flushStaticCanvas();
+  if (setForcedRoutePills(hlRefs)) schedDeclutter(0);
+}
+
+export function setRouteScrub(key, opts) {
+  if (!opts || !_activeRouteCtx || !S.map || !S.lyrRoute || !S.rdStatic) return;
+  if (key != null && _activeRouteCtx.key !== key) return;
+
+  const stepIdx = Math.trunc(Number(opts.stepIdx));
+  if (!Number.isFinite(stepIdx)) return;
+  const stepFrac = Math.max(0, Math.min(1, Number.isFinite(opts.stepFrac) ? opts.stepFrac : 0));
+  let scopeTi = null;
+  if (Array.isArray(opts.scopeTi) && opts.scopeTi.length >= 2) {
+    const a = Math.trunc(Number(opts.scopeTi[0]));
+    const b = Math.trunc(Number(opts.scopeTi[1]));
+    if (Number.isFinite(a) && Number.isFinite(b)) {
+      scopeTi = [Math.min(a, b), Math.max(a, b)];
+    }
+  }
+
+  // Commit any in-flight entry animation before scrubbing
+  finishRouteAnim();
+  if (!S.lyrRoute.hasLayer(_activeRouteCtx.routeGrp)) {
+    _activeRouteCtx.routeGrp.addTo(S.lyrRoute);
+    retrimRoutes(true);
+  }
+
+  _scrubState = { key: _activeRouteCtx.key, scopeTi, stepIdx, stepFrac };
+
+  let dimChanged = false;
+  let pillsChanged = false;
+  if (scopeTi) {
+    if (
+      !_hlState ||
+      _hlState.key !== _activeRouteCtx.key ||
+      _hlState.range[0] !== scopeTi[0] ||
+      _hlState.range[1] !== scopeTi[1]
+    ) {
+      highlightTimelineRange(_activeRouteCtx.key, scopeTi);
+    }
+    dimChanged = applyRouteDim('scrub-zoom');
+  } else {
+    if (_hlGrp && S.lyrRoute.hasLayer(_hlGrp)) {
+      S.lyrRoute.removeLayer(_hlGrp);
+      _hlGrp = null;
+      _hlTrims = [];
+      _hlState = null;
+      dimChanged = true;
+    }
+    if (applyRouteDim('scrub-full')) dimChanged = true;
+    const steps = (_activeRouteCtx.plan && _activeRouteCtx.plan.steps) || [];
+    const activeStep = steps.find(s => s.stepIdx === stepIdx);
+    const activeRefs =
+      activeStep && activeStep.refType && activeStep.refIdx >= 0
+        ? new Set([`${activeStep.refType}:${activeStep.refIdx}`])
+        : null;
+    pillsChanged = setForcedRoutePills(activeRefs);
+  }
+
+  if (dimChanged) flushStaticCanvas();
+  if (pillsChanged) schedDeclutter(0);
+
+  renderRouteScrub(S.map, _activeRouteCtx.plan, { scopeTi, stepIdx, stepFrac });
+}
+
+export function clearRouteScrub() {
+  clearRouteScrubCanvas();
+  if (!_scrubState) return;
+  _scrubState = null;
+
+  let dimChanged = false;
+  let pillsChanged = false;
+  if (_hlState && _activeRouteCtx && _hlState.key === _activeRouteCtx.key && _hlGrp) {
+    dimChanged = applyRouteDim('hl', true);
+    pillsChanged = setForcedRoutePills(_hlState.hlRefs || null);
+  } else {
+    dimChanged = applyRouteDim('none', true);
+    pillsChanged = setForcedRoutePills(null);
+  }
+  if (dimChanged) flushStaticCanvas();
+  if (pillsChanged) schedDeclutter(0);
+}
+
+export function focusTimelineRange(key, tiRange) {
+  if (!S.map || !_activeRouteCtx || !Array.isArray(tiRange) || tiRange.length < 2) return;
+  if (key != null && _activeRouteCtx.key !== key) return;
+
+  const rawA = Math.trunc(Number(tiRange[0]));
+  const rawB = Math.trunc(Number(tiRange[1]));
+  if (!Number.isFinite(rawA) || !Number.isFinite(rawB)) return;
+  const startIdx = Math.min(rawA, rawB);
+  const endIdx = Math.max(rawA, rawB);
+
+  finishRouteAnim();
+
+  const pts = [];
+  const steps = (_activeRouteCtx.plan && _activeRouteCtx.plan.steps) || [];
+  for (let i = 0; i < steps.length; i++) {
+    const s = steps[i];
+    if (s.stepIdx < startIdx || s.stepIdx > endIdx || !Array.isArray(s.raw)) continue;
+    for (let k = s.lo; k <= s.hi && k < s.raw.length; k++) {
+      pts.push(s.raw[k]);
+    }
+  }
+  if (!pts.length) return;
+  const bb = L.latLngBounds(pts);
+  if (!bb.isValid()) return;
+
+  layout();
+  const o = {
+    paddingTopLeft: [(S.SW ? 36 : 44) + S.SW, S.topH + 38],
+    paddingBottomRight: [36, S.cardsH + 32],
+    maxZoom: 16
+  };
+  stopMapAnim(S.map);
+  if (RM()) {
+    S.map.fitBounds(bb, { ...o, animate: false });
+  } else {
+    S.map.fitBounds(bb, { ...o, animate: true, duration: ANIM_DUR });
+  }
+}
+
+export function restoreViewBounds(key) {
+  if (!S.map) return;
+  if (key != null && _activeRouteCtx && _activeRouteCtx.key !== key) return;
+  const targetKey = key != null ? key : _activeRouteCtx && _activeRouteCtx.key;
+  let saved = targetKey ? _viewBoundsByKey.get(targetKey) : null;
+
+  if (!saved && _activeRouteCtx && _activeRouteCtx.plan && _activeRouteCtx.plan.steps) {
+    const pts = [];
+    for (const s of _activeRouteCtx.plan.steps) {
+      if (Array.isArray(s.raw)) {
+        for (let k = s.lo; k <= s.hi && k < s.raw.length; k++) pts.push(s.raw[k]);
+      }
+    }
+    if (pts.length) saved = { bb: L.latLngBounds(pts), mz: S.DAY ? 15 : 14 };
+  }
+  if (!saved || !saved.bb || !saved.bb.isValid()) return;
+
+  layout();
+  const o = {
+    paddingTopLeft: [(S.SW ? 28 : 44) + S.SW, S.topH + 30],
+    paddingBottomRight: [28, S.cardsH + 20],
+    maxZoom: saved.mz
+  };
+  stopMapAnim(S.map);
+  if (RM()) {
+    S.map.fitBounds(saved.bb, { ...o, animate: false });
+  } else {
+    S.map.fitBounds(saved.bb, { ...o, animate: true, duration: ANIM_DUR });
+  }
 }
 
 function paintBaseLayers() {
@@ -686,6 +1690,12 @@ export function layout() {
 export function fly(bb, mz, anim) {
   const map = S.map;
   if (!map || !bb || !bb.isValid()) return;
+  if (!_suppressFlyForPop && _activeRouteCtx && _activeRouteCtx.key) {
+    _viewBoundsByKey.set(_activeRouteCtx.key, {
+      bb: L.latLngBounds(bb.getSouthWest(), bb.getNorthEast()),
+      mz
+    });
+  }
   layout();
   const o = {
     paddingTopLeft: [(S.SW ? 28 : 44) + S.SW, S.topH + 30],
@@ -761,6 +1771,7 @@ export function renderViewpoints() {
       icon: L.divIcon({ className: '', html, iconSize: [sz, sz], iconAnchor: [sz / 2, sz / 2] }),
       zIndexOffset: isMini ? 350 : v.t === 'quick' ? 480 : 440
     }).addTo(S.lyrView);
+    tagMarkerNames(m, [v.n, v.en]);
     m.on('click', e => {
       L.DomEvent.stop(e);
       showPop({ vp: 1, v, d, ll: v.ll, n: v.n });
@@ -809,43 +1820,42 @@ export function selDn(k) {
   }
 }
 
-// Unified route segment renderer supporting car, rail, metro, bus & xfer kinds
-function addStyledSeg(sg, fallbackCc, { lyrRoute, rOpt, on, hi, past, cls, casL, fgL, ovL }) {
+// Unified route segment renderer supporting car, rail, metro, bus & xfer kinds (all L.Canvas)
+function addStyledSeg(sg, fallbackCc, { lyrRoute, rOpt, on, hi, past, cls = '', casL, fgL, ovL }) {
   const kind = sg.kind || '';
+  const cOpt = S.rdStatic ? { renderer: S.rdStatic } : rOpt;
   if (kind === 'xfer') {
-    const xOpt = S.rdStatic ? { renderer: S.rdStatic } : rOpt;
     const pw = hi
       ? L.polyline(sg.p, {
-          ...xOpt,
+          ...cOpt,
           color: CAS(),
           weight: on ? 6.5 : 4.5,
           opacity: 0.9,
           interactive: false,
           lineJoin: 'round',
           lineCap: 'round'
-        }).addTo(lyrRoute)
+        })
       : null;
+    if (pw && lyrRoute) pw.addTo(lyrRoute);
     const subs =
       hi && !past
-        ? segCountrySlices(sg, fallbackCc).map(s => ({
-            a: s.a,
-            b: s.b,
-            pl: L.polyline(s.p, {
-              ...xOpt,
+        ? segCountrySlices(sg, fallbackCc).map(s => {
+            const pl = L.polyline(s.p, {
+              ...cOpt,
               color: CC(s.c),
               weight: on ? 3 : 2.2,
               dashArray: '3 6',
               interactive: false,
               lineJoin: 'round',
               lineCap: 'round'
-            }).addTo(lyrRoute)
-          }))
+            });
+            if (lyrRoute) pl.addTo(lyrRoute);
+            return { a: s.a, b: s.b, pl };
+          })
         : [
-            {
-              a: 0,
-              b: sg.p.length - 1,
-              pl: L.polyline(sg.p, {
-                ...xOpt,
+            (() => {
+              const pl = L.polyline(sg.p, {
+                ...cOpt,
                 color: S.GREY,
                 weight: on ? 3 : 2,
                 dashArray: '3 6',
@@ -853,9 +1863,13 @@ function addStyledSeg(sg, fallbackCc, { lyrRoute, rOpt, on, hi, past, cls, casL,
                 interactive: false,
                 lineJoin: 'round',
                 lineCap: 'round'
-              }).addTo(lyrRoute)
-            }
+              });
+              if (lyrRoute) pl.addTo(lyrRoute);
+              return { a: 0, b: sg.p.length - 1, pl };
+            })()
           ];
+    if (pw && casL) casL.push(pw);
+    if (fgL) fgL.push(...subs.map(s => s.pl));
     if (on && (sg.ts || sg.te)) {
       S.TRIMS.push({ raw: sg.p, cas: pw, subs, ts: sg.ts ? 11 : 0, te: sg.te ? 11 : 0 });
     }
@@ -870,52 +1884,53 @@ function addStyledSeg(sg, fallbackCc, { lyrRoute, rOpt, on, hi, past, cls, casL,
 
   const pw = hi
     ? L.polyline(sg.p, {
-        ...rOpt,
+        ...cOpt,
         color: CAS(),
         weight: casW,
         interactive: false,
         lineJoin: 'round',
         className: cls
-      }).addTo(lyrRoute)
+      })
     : null;
+  if (pw && lyrRoute) pw.addTo(lyrRoute);
 
   let subs;
   let prs;
   if (hi && !past) {
-    subs = segCountrySlices(sg, fallbackCc).map(s => ({
-      a: s.a,
-      b: s.b,
-      pl: L.polyline(s.p, {
-        ...rOpt,
+    subs = segCountrySlices(sg, fallbackCc).map(s => {
+      const pl = L.polyline(s.p, {
+        ...cOpt,
         color: CC(s.c),
         weight: fgW,
         dashArray: dash,
         interactive: false,
         lineJoin: 'round',
         className: cls
-      }).addTo(lyrRoute)
-    }));
+      });
+      if (lyrRoute) pl.addTo(lyrRoute);
+      return { a: s.a, b: s.b, pl };
+    });
     prs = subs.map(s => s.pl);
   } else {
-    prs = [
-      L.polyline(sg.p, {
-        ...rOpt,
-        color: S.GREY,
-        weight: fgW,
-        dashArray: dash,
-        opacity: hi ? 0.6 : 0.75,
-        interactive: false,
-        lineJoin: 'round',
-        className: cls
-      }).addTo(lyrRoute)
-    ];
-    subs = prs.map(pl => ({ a: 0, b: sg.p.length - 1, pl }));
+    const pl = L.polyline(sg.p, {
+      ...cOpt,
+      color: S.GREY,
+      weight: fgW,
+      dashArray: dash,
+      opacity: hi ? 0.6 : 0.75,
+      interactive: false,
+      lineJoin: 'round',
+      className: cls
+    });
+    if (lyrRoute) pl.addTo(lyrRoute);
+    prs = [pl];
+    subs = [{ a: 0, b: sg.p.length - 1, pl }];
   }
 
   let ov = null;
   if (on && isMetro) {
     ov = L.polyline(sg.p, {
-      ...rOpt,
+      ...cOpt,
       color: DARK() ? '#1c1917' : '#fff',
       weight: 1.5,
       opacity: 0.75,
@@ -923,7 +1938,8 @@ function addStyledSeg(sg, fallbackCc, { lyrRoute, rOpt, on, hi, past, cls, casL,
       interactive: false,
       lineJoin: 'round',
       className: cls
-    }).addTo(lyrRoute);
+    });
+    if (lyrRoute) ov.addTo(lyrRoute);
   }
 
   if (pw && casL) casL.push(pw);
@@ -937,6 +1953,14 @@ function addStyledSeg(sg, fallbackCc, { lyrRoute, rOpt, on, hi, past, cls, casL,
 // Overview / Base / Leg map renderer
 export function render(anim = true) {
   if (S.DAY) return renderDay(anim);
+  const prevHl = !anim ? _hlState : null;
+  const prevScrub = !anim ? _scrubState : null;
+  clearScheduleHighlight();
+  clearProgressiveReveal();
+  clearRouteScrubCanvas();
+  _scrubState = null;
+  clearRouteHighlightState();
+  cancelRouteAnim();
   const { lyrRoute, lyrSights, lyrBases, rdStatic } = S;
   hideBgRoutes(S.map);
   lyrRoute.clearLayers();
@@ -944,6 +1968,8 @@ export function render(anim = true) {
   lyrBases.clearLayers();
   S.BT = [];
   S.TRIMS = [];
+  _routePills = [];
+  _activeRouteCtx = null;
   _lastTrimZoom = null;
 
   if (isSingleBase() && D.B.length) {
@@ -1047,6 +2073,7 @@ export function render(anim = true) {
       offset: o0,
       className: 'lb lbase on'
     });
+    tagMarkerNames(mBase, [b0.n, shortN(b0.n), b0.h && b0.h.n]);
     S.BT.push({ m: mBase, d: d0, w: hh, hh });
     mBase.on('click', e => {
       L.DomEvent.stop(e);
@@ -1059,6 +2086,7 @@ export function render(anim = true) {
 
   const act = S.cur > 0 ? D.B[S.cur - 1] : null;
   const mergedEnIdx = new Set();
+  let activeLegAnim = null;
 
   [...D.B]
     .sort((a, b) => (a === act) - (b === act))
@@ -1069,18 +2097,19 @@ export function render(anim = true) {
       const on = act === b && S.LEG;
       const hi = on || !act;
       const past = isPast(b.days[0].d);
-      const cls = on ? 'drw-h' : '';
-      const casL = [];
-      const fgL = [];
-      const ovL = [];
-      const rOpt = on ? {} : { renderer: rdStatic };
-
-      segs.forEach(sg => {
-        addStyledSeg(sg, ctB(li), { lyrRoute, rOpt, on, hi, past, cls, casL, fgL, ovL });
-      });
+      const rOpt = { renderer: rdStatic };
 
       if (on) {
-        DRAW(casL, fgL, anim, ovL);
+        const casL = [];
+        const fgL = [];
+        const ovL = [];
+        segs.forEach(sg => {
+          addStyledSeg(sg, ctB(li), { lyrRoute: null, rOpt, on: true, hi: true, past, cls: '', casL, fgL, ovL });
+        });
+        const routeGrp = stageRouteGroup(casL, fgL, ovL);
+        const legKey = 'L' + li;
+        const plan = buildSegsTimeline(segs, { key: legKey, fallbackCc: ctB(li), past });
+        activeLegAnim = { key: legKey, routeGrp, plan };
         const xfs = (!Array.isArray(b.route) && b.route.xf) || [];
         const d0 = b.days[0] && b.days[0].d;
         const dayXfers = (d0 && D.XFER[d0]) || [];
@@ -1144,6 +2173,29 @@ export function render(anim = true) {
             });
           }
         });
+        // Render clickable route pills for active Leg view (L1..L7) with zoom-proportional metadata
+        (d0 && D.LEGL[d0] ? D.LEGL[d0] : []).forEach(l => {
+          const lcc = l.cc || ctB(li);
+          const isTrn = !!(l.trn || l.ico === 'trn' || l.ico === 'bus' || l.ico === 'metro');
+          const tt = L.tooltip({
+            permanent: true,
+            direction: 'center',
+            className: 'lb lleg' + (isTrn ? ' trn' : '') + (l.sh ? ' sh' : ''),
+            interactive: true
+          })
+            .setLatLng(l.ll)
+            .setContent(
+              `<span class="mpill" style="--cc:var(--c-${lcc})">${svgI(l.ico || (l.trn ? 'trn' : 'car'), '')}${l.t}</span>`
+            )
+            .addTo(lyrSights);
+          const refIdx = matchLeglSegIdx(l, segs);
+          const refPts = refIdx >= 0 && segs[refIdx] ? segs[refIdx].p : null;
+          registerRoutePill(tt, computeSegMeta(refPts, 'leg', 's', refIdx), l.ll);
+        });
+      } else {
+        segs.forEach(sg => {
+          addStyledSeg(sg, ctB(li), { lyrRoute, rOpt, on: false, hi, past, cls: '' });
+        });
       }
 
       if (li > 0) {
@@ -1163,6 +2215,33 @@ export function render(anim = true) {
         );
       }
     });
+
+  if (activeLegAnim) {
+    const { key: legKey, routeGrp, plan } = activeLegAnim;
+    _activeRouteCtx = {
+      key: legKey,
+      routeGrp,
+      plan,
+      layers: routeGrp._routeLayers,
+      origOp: routeGrp._routeOrigOp
+    };
+    animateRoutePlan(S.map, plan, {
+      key: legKey,
+      anim,
+      onBeforeRun: () => retrimRoutes(true),
+      onCommit: () => {
+        if (!S.map || !S.lyrRoute) return;
+        if (!S.lyrRoute.hasLayer(routeGrp)) routeGrp.addTo(S.lyrRoute);
+        retrimRoutes(true);
+      }
+    });
+    if (prevHl && prevHl.key === legKey) {
+      highlightTimelineRange(prevHl.key, prevHl.range);
+    }
+    if (prevScrub && prevScrub.key === legKey) {
+      setRouteScrub(prevScrub.key, prevScrub);
+    }
+  }
 
   D.B.forEach((b, i) => {
     const on = act === b;
@@ -1190,6 +2269,7 @@ export function render(anim = true) {
           }),
           zIndexOffset: 500
         }).addTo(lyrSights);
+        tagMarkerNames(m, [s[0], nm(s[0])]);
         m.bindTooltip(nm(s[0]), { permanent: true, direction: 'right', offset: [12, 0], className: 'lb ls' });
         m.on('click', e => {
           L.DomEvent.stop(e);
@@ -1235,6 +2315,7 @@ export function render(anim = true) {
       }),
       zIndexOffset: on ? 2000 : 1000
     }).addTo(lyrBases);
+    tagMarkerNames(m, [b.n, shortN(b.n), b.h && b.h.n]);
     const d = DIR_MAP[b.lab] || 'right';
     const o =
       d === 'left'
@@ -1261,9 +2342,17 @@ export function render(anim = true) {
   if (!anim || RM()) schedDeclutter(0);
 }
 
-// End-leg (8.02 Budapest -> BUD) dedicated map renderer with full DRAW(), segCountrySlices() & LEGL['8.02']
+// End-leg (8.02 Budapest -> BUD) dedicated map renderer with Canvas route animation, segCountrySlices() & LEGL['8.02']
 export function renderEndLeg(anim = true) {
-  const { lyrRoute, lyrSights, lyrBases } = S;
+  const prevHl = !anim ? _hlState : null;
+  const prevScrub = !anim ? _scrubState : null;
+  clearScheduleHighlight();
+  clearProgressiveReveal();
+  clearRouteScrubCanvas();
+  _scrubState = null;
+  clearRouteHighlightState();
+  cancelRouteAnim();
+  const { lyrRoute, lyrSights, lyrBases, rdStatic } = S;
   const lastBi = D.B.length - 1;
   const lastBase = D.B[lastBi];
   const cc = ctB(lastBi);
@@ -1274,6 +2363,8 @@ export function renderEndLeg(anim = true) {
   lyrBases.clearLayers();
   S.BT = [];
   S.TRIMS = [];
+  _routePills = [];
+  _activeRouteCtx = null;
   _lastTrimZoom = null;
 
   showBgRoutes(S.map);
@@ -1284,11 +2375,24 @@ export function renderEndLeg(anim = true) {
   const fgL = [];
   const ovL = [];
   segs.forEach(sg => {
-    addStyledSeg(sg, cc, { lyrRoute, rOpt: {}, on: true, hi: true, past: false, cls: 'drw-h', casL, fgL, ovL });
+    addStyledSeg(sg, cc, {
+      lyrRoute: null,
+      rOpt: { renderer: rdStatic },
+      on: true,
+      hi: true,
+      past: false,
+      cls: '',
+      casL,
+      fgL,
+      ovL
+    });
   });
-  DRAW(casL, fgL, anim, ovL);
+  const routeGrp = stageRouteGroup(casL, fgL, ovL);
+  const plan = buildSegsTimeline(segs, { key: dk, fallbackCc: cc, past: false });
 
-  // Budapest base marker (non-interactive in end-leg view)
+  const revealItems = [];
+
+  // Budapest base marker (non-interactive in end-leg view; morning origin always visible)
   const hh = 32;
   const mBase = L.marker(lastBase.ll, {
     icon: L.divIcon({
@@ -1307,6 +2411,8 @@ export function renderEndLeg(anim = true) {
     className: 'lb lbase on'
   });
   S.BT.push({ m: mBase, d: 'left', w: hh, hh });
+  tagMarkerNames(mBase, [lastBase.n, shortN(lastBase.n), lastBase.h && lastBase.h.n]);
+  revealItems.push({ layer: mBase, ll: lastBase.ll, isOrigin: true });
 
   // Airport BUD destination marker
   const budIdx = D.IDX['Аэропорт Будапешт (BUD)'];
@@ -1320,6 +2426,7 @@ export function renderEndLeg(anim = true) {
     }),
     zIndexOffset: 600
   }).addTo(lyrSights);
+  tagMarkerNames(mAir, ['Аэропорт BUD', 'Аэропорт Будапешт (BUD)']);
   mAir.bindTooltip('Аэропорт BUD', {
     permanent: true,
     direction: 'right',
@@ -1332,6 +2439,7 @@ export function renderEndLeg(anim = true) {
       showPop(budIdx.bi, budIdx.si);
     });
   }
+  revealItems.push({ layer: mAir, ll: budLl, isDest: true });
 
   (D.XFER[dk] || []).forEach(x => {
     const xcc = x.cc || cc;
@@ -1348,31 +2456,156 @@ export function renderEndLeg(anim = true) {
       L.DomEvent.stop(e);
       showPop({ xf: 1, n: 'Пересадка · ' + x.n, ll: x.ll, d: dk, dr: x.d, ds: x.ds, u: x.u, cc: xcc });
     });
+    revealItems.push({ layer: m, ll: x.ll });
   });
 
   (D.LEGL[dk] || []).forEach(l => {
     const lcc = l.cc || cc;
     const isTrn = !!(l.trn || l.ico === 'trn' || l.ico === 'bus' || l.ico === 'metro');
-    L.tooltip({
+    const tt = L.tooltip({
       permanent: true,
       direction: 'center',
       className: 'lb lleg' + (isTrn ? ' trn' : '') + (l.sh ? ' sh' : ''),
-      interactive: false
+      interactive: true
     })
       .setLatLng(l.ll)
       .setContent(`<span class="mpill" style="--cc:var(--c-${lcc})">${svgI(l.ico || (l.trn ? 'trn' : 'car'), '')}${l.t}</span>`)
       .addTo(lyrSights);
+    const refIdx = matchLeglSegIdx(l, segs);
+    const refPts = refIdx >= 0 && segs[refIdx] ? segs[refIdx].p : null;
+    const pillMeta = computeSegMeta(refPts, 'leg', 's', refIdx);
+    registerRoutePill(tt, pillMeta, l.ll);
+    revealItems.push({ layer: tt, ll: l.ll, pillMeta });
   });
 
   renderViewpoints();
-  retrimRoutes(true);
+  _activeRouteCtx = {
+    key: dk,
+    routeGrp,
+    plan,
+    layers: routeGrp._routeLayers,
+    origOp: routeGrp._routeOrigOp
+  };
+  const onEndLegProgress = setupProgressiveReveal(revealItems, plan);
+  animateRoutePlan(S.map, plan, {
+    key: dk,
+    anim,
+    onBeforeRun: () => retrimRoutes(true),
+    onProgress: onEndLegProgress,
+    onCommit: () => {
+      if (!S.map || !S.lyrRoute) return;
+      if (!S.lyrRoute.hasLayer(routeGrp)) routeGrp.addTo(S.lyrRoute);
+      retrimRoutes(true);
+    }
+  });
+  if (prevHl && prevHl.key === dk) {
+    highlightTimelineRange(prevHl.key, prevHl.range);
+  }
+  if (prevScrub && prevScrub.key === dk) {
+    setRouteScrub(prevScrub.key, prevScrub);
+  }
   if (!anim || RM()) schedDeclutter(0);
   const lls = [...segs.flatMap(sg => sg.p || []), lastBase.ll, budLl];
   fly(L.latLngBounds(lls), 13, anim);
 }
 
-// Single-day map renderer
+function walkElevSpanM(w, wi, dayKey, segsLen) {
+  if (w && Number.isFinite(w.dh) && w.dh >= 0) return Math.round(w.dh);
+  const ev = dayKey && D.ELEV && D.ELEV[dayKey];
+  const evSegs = ev && Array.isArray(ev.segs) ? ev.segs : null;
+  if (evSegs && evSegs.length) {
+    const tl = D.TIMELINE && Array.isArray(D.TIMELINE[dayKey]) && D.TIMELINE[dayKey].length ? D.TIMELINE[dayKey] : null;
+    const stepIndices = [];
+    if (tl) {
+      for (let i = 0; i < tl.length; i++) {
+        const t = tl[i];
+        if (Array.isArray(t) && t[0] === 'w' && Math.trunc(Number(t[1])) === wi) stepIndices.push(i);
+      }
+    } else {
+      stepIndices.push((segsLen || 0) + wi);
+    }
+    let exactSeg = null;
+    let broadSeg = null;
+    for (let s = 0; s < evSegs.length; s++) {
+      const seg = evSegs[s];
+      if (!seg || seg.m !== 'walk' || !Array.isArray(seg.ti) || seg.ti.length < 2) continue;
+      if (!Array.isArray(seg.h) || seg.h.length < 2) continue;
+      const a = Math.min(seg.ti[0], seg.ti[1]);
+      const b = Math.max(seg.ti[0], seg.ti[1]);
+      for (let k = 0; k < stepIndices.length; k++) {
+        const si = stepIndices[k];
+        if (si >= a && si <= b) {
+          if (a === si && b === si && !exactSeg) exactSeg = seg;
+          else if (!broadSeg) broadSeg = seg;
+        }
+      }
+    }
+    const pick = exactSeg || broadSeg;
+    if (pick) {
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (let i = 0; i < pick.h.length; i++) {
+        const h = pick.h[i];
+        if (Number.isFinite(h)) {
+          if (h < lo) lo = h;
+          if (h > hi) hi = h;
+        }
+      }
+      if (hi >= lo && Number.isFinite(hi - lo)) return Math.round(hi - lo);
+    }
+  }
+  return Math.max(0, Math.round(Number(w && w.up) || 0));
+}
+
+function formatWalkPillLabel(w, wi, dayKey, segsLen) {
+  if (!w) return '';
+  if (w.kind === 'xfer') return String(w.t || '');
+
+  const rawParts = String(w.t || '')
+    .split('·')
+    .map(p => p.trim())
+    .filter(Boolean);
+
+  let distPart = '';
+  let durPart = '';
+  for (let i = 0; i < rawParts.length; i++) {
+    const p = rawParts[i];
+    if (!distPart && /^\d+(?:[.,]\d+)?\s*(?:км|м)$/i.test(p)) {
+      distPart = p;
+      continue;
+    }
+    if (!durPart) {
+      const dm = p.match(/^(\d+\s*ч(?:\s*\d+\s*мин)?|\d+\s*мин)(?:\b|$)/i);
+      if (dm) {
+        durPart = dm[1].replace(/\s+/g, ' ').trim();
+      }
+    }
+  }
+
+  if (!distPart && Number.isFinite(w.km) && w.km > 0) {
+    distPart = w.km < 0.2 ? `${Math.round(w.km * 1000)} м` : `${w.km.toFixed(1).replace('.', ',')} км`;
+  }
+
+  const parts = [];
+  if (distPart) parts.push(distPart);
+  if (durPart) parts.push(durPart);
+
+  const dh = walkElevSpanM(w, wi, dayKey, segsLen);
+  if (dh >= 50) parts.push(`↕${dh} м`);
+
+  return parts.join(' · ') || String(w.t || '');
+}
+
+// Single-day map renderer (all steady-state routes on L.Canvas + continuous base-to-base Canvas animation)
 export function renderDay(anim = true) {
+  const prevHl = !anim ? _hlState : null;
+  const prevScrub = !anim ? _scrubState : null;
+  clearScheduleHighlight();
+  clearProgressiveReveal();
+  clearRouteScrubCanvas();
+  _scrubState = null;
+  clearRouteHighlightState();
+  cancelRouteAnim();
   const { lyrRoute, lyrSights, lyrBases, rdStatic } = S;
   const dayKey = S.DAY;
   const dp = D.DAYPLAN[dayKey];
@@ -1384,6 +2617,8 @@ export function renderDay(anim = true) {
   lyrBases.clearLayers();
   S.BT = [];
   S.TRIMS = [];
+  _routePills = [];
+  _activeRouteCtx = null;
   _lastTrimZoom = null;
 
   if (isSingleBase()) hideBgRoutes(S.map);
@@ -1422,38 +2657,33 @@ export function renderDay(anim = true) {
     }
   });
 
+  const casL = [];
+  const fgL = [];
+  const ovL = [];
+  const extraL = [];
+
   if (pureWalk && !dayWalks.length && !dayLifts.length && !isSingleBase()) {
-    L.polyline(
-      st.map(s => s.ll),
-      {
-        renderer: rdStatic,
-        color: CC(baseCc),
-        opacity: 0.5,
-        weight: 2,
-        dashArray: '2 6',
-        lineCap: 'round',
-        interactive: false
-      }
-    ).addTo(lyrRoute);
+    extraL.push(
+      L.polyline(
+        st.map(s => s.ll),
+        {
+          renderer: rdStatic,
+          color: CC(baseCc),
+          opacity: 0.5,
+          weight: 2,
+          dashArray: '2 6',
+          lineCap: 'round',
+          interactive: false
+        }
+      )
+    );
   }
 
   if (segs.length) {
-    const casL = [];
-    const fgL = [];
-    const ovL = [];
-    const useCanvas = !!(rdStatic && (segs.length > 3 || !anim || RM()));
-    const rOpt = useCanvas ? { renderer: rdStatic } : {};
-    const cls = useCanvas ? '' : 'drw-h';
+    const rOpt = { renderer: rdStatic };
     segs.forEach(sg => {
-      addStyledSeg(sg, baseCc, { lyrRoute, rOpt, on: true, hi: true, past: false, cls, casL, fgL, ovL });
+      addStyledSeg(sg, baseCc, { lyrRoute: null, rOpt, on: true, hi: true, past: false, cls: '', casL, fgL, ovL });
     });
-    if (useCanvas) {
-      fgL.forEach(l => l.bringToFront());
-      ovL.forEach(l => l.bringToFront());
-      DRAW([], [], false);
-    } else {
-      DRAW(casL, fgL, anim, ovL);
-    }
   }
 
   const routedPts = [...pts, ...dayWalks.flatMap(w => w.c), ...dayLifts.flatMap(l => l.c)];
@@ -1470,21 +2700,24 @@ export function renderDay(anim = true) {
         }
       }
       if (bd > 0.25 && bp) {
-        L.polyline([bp, s.ll], {
-          renderer: rdStatic,
-          color: CC(ctOfPlace(s.n, baseCc)),
-          opacity: 0.5,
-          weight: 3,
-          dashArray: '2 7',
-          lineCap: 'round',
-          interactive: false
-        }).addTo(lyrRoute);
+        extraL.push(
+          L.polyline([bp, s.ll], {
+            renderer: rdStatic,
+            color: CC(ctOfPlace(s.n, baseCc)),
+            opacity: 0.5,
+            weight: 3,
+            dashArray: '2 7',
+            lineCap: 'round',
+            interactive: false
+          })
+        );
       }
     });
   }
 
   let n = 0;
   const seen = new Set();
+  const dayRevealMarkers = [];
   st.forEach(s => {
     if (s.base != null) {
       if (seen.has(s.base)) return;
@@ -1509,6 +2742,9 @@ export function renderDay(anim = true) {
         className: 'lb lbase on'
       });
       S.BT.push({ m, d: 'right', w, hh });
+      const bObj = D.B[s.base];
+      tagMarkerNames(m, [s.n, bObj && bObj.n, bObj && shortN(bObj.n), bObj && bObj.h && bObj.h.n]);
+      dayRevealMarkers.push({ layer: m, ll: s.ll, isBase: true, firstBase: seen.size === 1 });
       return;
     }
     if (suppressedStops.has(s.n)) return;
@@ -1524,15 +2760,18 @@ export function renderDay(anim = true) {
       }),
       zIndexOffset: 1000 - n
     }).addTo(lyrSights);
+    tagMarkerNames(m, [s.n, nm(s.n)]);
     m.bindTooltip(nm(s.n), { permanent: true, direction: 'right', offset: [10, 0], className: 'lb ls' });
     m.on('click', e => {
       L.DomEvent.stop(e);
       showPop(s.bi, s.si);
     });
+    dayRevealMarkers.push({ layer: m, ll: s.ll, isStop: true });
   });
 
   const pkPts = [];
-  dayWalks.forEach(w => {
+  const walkTrims = [];
+  dayWalks.forEach((w, wi) => {
     const cc = w.cc || baseCc;
     const col = CC(cc);
     const isXfer = w.kind === 'xfer';
@@ -1544,7 +2783,7 @@ export function renderDay(anim = true) {
       interactive: false,
       lineJoin: 'round',
       lineCap: 'round'
-    }).addTo(lyrRoute);
+    });
     const pFg = L.polyline(w.c, {
       renderer: rdStatic,
       color: col,
@@ -1553,14 +2792,22 @@ export function renderDay(anim = true) {
       lineCap: 'round',
       lineJoin: 'round',
       interactive: false
-    }).addTo(lyrRoute);
+    });
+    casL.push(pCas);
+    fgL.push(pFg);
+    let tsPx = 0;
+    let tePx = 0;
     if (isXfer && w.c.length >= 2) {
       const tsXf = w.ts || dayXfers.some(x => x.ll && hv(w.c[0], x.ll) <= XFER_HUB_KM);
       const teXf = w.te || dayXfers.some(x => x.ll && hv(w.c[w.c.length - 1], x.ll) <= XFER_HUB_KM);
       if (tsXf || teXf) {
-        S.TRIMS.push({ raw: w.c, pls: [pCas, pFg], ts: tsXf ? 10 : 0, te: teXf ? 10 : 0 });
+        tsPx = tsXf ? 10 : 0;
+        tePx = teXf ? 10 : 0;
+        S.TRIMS.push({ raw: w.c, pls: [pCas, pFg], ts: tsPx, te: tePx });
       }
     }
+    walkTrims[wi] = { tsPx, tePx };
+    const walkLbl = formatWalkPillLabel(w, wi, dayKey, segs.length);
     if (w.p && !pkPts.some(p => hv(p, w.p) < PARK_DEDUP_KM)) {
       pkPts.push(w.p);
       const m = L.marker(w.p, {
@@ -1588,26 +2835,30 @@ export function renderDay(anim = true) {
           paid: w.paid,
           note: w.pnote,
           cc,
-          ds: `Оставляем машину здесь. Дальше пешком по пунктиру: ${w.t} с возвратом к машине.`
+          ds: `Оставляем машину здесь. Дальше пешком по пунктиру: ${walkLbl} с возвратом к машине.`
         });
       });
+      dayRevealMarkers.push({ layer: m, ll: w.p });
     }
-    if (w.m && w.t) {
-      L.tooltip({
+    if (w.m && walkLbl) {
+      const tt = L.tooltip({
         permanent: true,
         direction: 'center',
         className: isXfer ? 'lb lxfer' : 'lb lwk' + (pureWalk ? ' always' : ''),
-        interactive: false
+        interactive: true
       })
         .setLatLng(w.m)
         .setContent(
-          `<span class="mpill wk${isXfer ? ' xfer' : ''}" style="--cc:var(--c-${cc})">${svgI('wlk', '')}${w.t}</span>`
+          `<span class="mpill wk${isXfer ? ' xfer' : ''}" style="--cc:var(--c-${cc})">${svgI('wlk', '')}${walkLbl}</span>`
         )
         .addTo(lyrSights);
+      const pillMeta = computeSegMeta(w.c, isXfer ? 'xfer' : 'walk', 'w', wi);
+      registerRoutePill(tt, pillMeta, w.m);
+      dayRevealMarkers.push({ layer: tt, ll: w.m, pillMeta });
     }
   });
 
-  dayLifts.forEach(lf => {
+  dayLifts.forEach((lf, lfi) => {
     const cc = lf.cc || baseCc;
     const kind = lf.kind || 'lift';
     const isBoat = kind === 'boat';
@@ -1625,7 +2876,8 @@ export function renderDay(anim = true) {
       interactive: false,
       lineCap: 'round',
       lineJoin: 'round'
-    }).addTo(lyrRoute);
+    });
+    casL.push(pCas);
     pls.push(pCas);
 
     if (isBoat) {
@@ -1638,7 +2890,8 @@ export function renderDay(anim = true) {
         lineCap: 'round',
         lineJoin: 'round',
         interactive: false
-      }).addTo(lyrRoute);
+      });
+      fgL.push(pBoat);
       pls.push(pBoat);
     } else if (isSnow) {
       const pSnow = L.polyline(lf.c, {
@@ -1650,7 +2903,8 @@ export function renderDay(anim = true) {
         lineCap: 'round',
         lineJoin: 'round',
         interactive: false
-      }).addTo(lyrRoute);
+      });
+      fgL.push(pSnow);
       pls.push(pSnow);
     } else {
       const pCab = L.polyline(lf.c, {
@@ -1661,7 +2915,7 @@ export function renderDay(anim = true) {
         interactive: false,
         lineCap: 'round',
         lineJoin: 'round'
-      }).addTo(lyrRoute);
+      });
       const pDot = L.polyline(lf.c, {
         renderer: rdStatic,
         color: col,
@@ -1670,7 +2924,9 @@ export function renderDay(anim = true) {
         dashArray: '0.1 14',
         lineCap: 'round',
         interactive: false
-      }).addTo(lyrRoute);
+      });
+      fgL.push(pCab);
+      ovL.push(pDot);
       pls.push(pCab, pDot);
     }
 
@@ -1678,7 +2934,7 @@ export function renderDay(anim = true) {
       S.TRIMS.push({ raw: lf.c, pls, ts: lf.ts ? 10 : 0, te: lf.te ? 10 : 0 });
     }
     if (!lf.ts) {
-      L.marker(lf.c[0], {
+      const mSt0 = L.marker(lf.c[0], {
         icon: L.divIcon({
           className: '',
           html: `<div class="st-dot" style="--cc:${dotCss}"></div>`,
@@ -1688,9 +2944,10 @@ export function renderDay(anim = true) {
         zIndexOffset: 1500,
         interactive: false
       }).addTo(lyrSights);
+      dayRevealMarkers.push({ layer: mSt0, ll: lf.c[0] });
     }
     if (!lf.te && lf.c.length >= 2) {
-      L.marker(lf.c[lf.c.length - 1], {
+      const mSt1 = L.marker(lf.c[lf.c.length - 1], {
         icon: L.divIcon({
           className: '',
           html: `<div class="st-dot" style="--cc:${dotCss}"></div>`,
@@ -1700,6 +2957,7 @@ export function renderDay(anim = true) {
         zIndexOffset: 1500,
         interactive: false
       }).addTo(lyrSights);
+      dayRevealMarkers.push({ layer: mSt1, ll: lf.c[lf.c.length - 1] });
     }
     if (Array.isArray(lf.mids)) {
       lf.mids.forEach(mid => {
@@ -1733,6 +2991,7 @@ export function renderDay(anim = true) {
             });
           });
         }
+        dayRevealMarkers.push({ layer: mm, ll: mll });
       });
     }
     if (lf.p && !pkPts.some(p => hv(p, lf.p) < PARK_DEDUP_KM)) {
@@ -1765,18 +3024,22 @@ export function renderDay(anim = true) {
           ds: lf.pds || `Оставляем машину у нижней станции. Дальше на канатке ${lf.n} (${lt} в одну сторону).`
         });
       });
+      dayRevealMarkers.push({ layer: m, ll: lf.p });
     }
     const pillCls = 'mpill lf' + (isBoat ? ' lf-boat' : isSnow ? ' lf-snow' : '');
     const pillIco = lf.ico || (isBoat ? 'boat' : isSnow ? 'snow' : 'cbl');
-    L.tooltip({
+    const tt = L.tooltip({
       permanent: true,
       direction: 'center',
       className: 'lb llift' + (lf.sh ? ' sh' : ''),
-      interactive: false
+      interactive: true
     })
       .setLatLng(lf.m)
       .setContent(`<span class="${pillCls}" style="--cc:var(--c-${cc})">${svgI(pillIco, '')}${lt}</span>`)
       .addTo(lyrSights);
+    const pillMeta = computeSegMeta(lf.c, 'lift', 'l', lfi);
+    registerRoutePill(tt, pillMeta, lf.m);
+    dayRevealMarkers.push({ layer: tt, ll: lf.m, pillMeta });
   });
 
   st.forEach(s => {
@@ -1821,6 +3084,7 @@ export function renderDay(anim = true) {
         ds
       });
     });
+    dayRevealMarkers.push({ layer: m, ll: pk });
   });
 
   // Transfer rings with zIndexOffset 2200 (above .bm 2000 & .dn 1000), never hidden by .sh
@@ -1837,6 +3101,7 @@ export function renderDay(anim = true) {
       }),
       zIndexOffset: 2200
     }).addTo(lyrSights);
+    tagMarkerNames(m, [x.n, hub && hub.n, hub && nm(hub.n)]);
     if (hub) {
       m.bindTooltip(nm(hub.n), { permanent: true, direction: 'right', offset: [11, 0], className: 'lb ls' });
     }
@@ -1854,27 +3119,291 @@ export function renderDay(anim = true) {
         cc
       });
     });
+    dayRevealMarkers.push({ layer: m, ll: x.ll });
   });
 
   (D.LEGL[dayKey] || []).forEach(l => {
     const cc = l.cc || baseCc;
     const isTrn = !!(l.trn || l.ico === 'trn' || l.ico === 'bus' || l.ico === 'metro');
-    L.tooltip({
+    const tt = L.tooltip({
       permanent: true,
       direction: 'center',
       className: 'lb lleg' + (isTrn ? ' trn' : '') + (l.sh ? ' sh' : ''),
-      interactive: false
+      interactive: true
     })
       .setLatLng(l.ll)
       .setContent(
         `<span class="mpill" style="--cc:var(--c-${cc})">${svgI(l.ico || (l.trn ? 'trn' : 'car'), '')}${l.t}</span>`
       )
       .addTo(lyrSights);
+    const refIdx = matchLeglSegIdx(l, segs);
+    const refPts = refIdx >= 0 && segs[refIdx] ? segs[refIdx].p : null;
+    const pillMeta = computeSegMeta(refPts, 'leg', 's', refIdx);
+    registerRoutePill(tt, pillMeta, l.ll);
+    dayRevealMarkers.push({ layer: tt, ll: l.ll, pillMeta });
   });
 
   renderViewpoints();
-  retrimRoutes(true);
+  if (S.VP_ON && S.lyrView && typeof S.lyrView.eachLayer === 'function') {
+    S.lyrView.eachLayer(m => {
+      const llObj = m && typeof m.getLatLng === 'function' ? m.getLatLng() : null;
+      if (llObj) dayRevealMarkers.push({ layer: m, ll: [llObj.lat, llObj.lng] });
+    });
+  }
+
+  const routeGrp = stageRouteGroup(casL, fgL, ovL, extraL);
+  const plan = buildDayTimeline(dayKey, { segs, walks: dayWalks, walkTrims, lifts: dayLifts, baseCc });
+
+  // Tag morning origin (t=0, visible at start) and evening destination (t=0.98) geometrically from day's timeline
+  const firstStep = plan.steps[0];
+  const lastStep = plan.steps[plan.steps.length - 1];
+  const startPt = firstStep && firstStep.raw ? firstStep.raw[firstStep.rev ? firstStep.hi : firstStep.lo] : null;
+  const endPt = lastStep && lastStep.raw ? lastStep.raw[lastStep.rev ? lastStep.lo : lastStep.hi] : null;
+  let hasMarkedOrigin = false;
+  for (let i = 0; i < dayRevealMarkers.length; i++) {
+    const it = dayRevealMarkers[i];
+    if (it.isBase) {
+      if (startPt && hv(it.ll, startPt) <= 0.6) {
+        it.isOrigin = true;
+        hasMarkedOrigin = true;
+      } else if (endPt && hv(it.ll, endPt) <= 0.6) {
+        it.isDest = true;
+      } else if (it.firstBase && !startPt) {
+        it.isOrigin = true;
+        hasMarkedOrigin = true;
+      }
+    } else if (!it.pillMeta && it.ll) {
+      if (D.AIR_IN && startPt && hv(it.ll, D.AIR_IN) <= 0.8 && hv(it.ll, startPt) <= 1.2) {
+        it.isOrigin = true;
+        hasMarkedOrigin = true;
+      } else if (D.AIR_OUT && endPt && hv(it.ll, D.AIR_OUT) <= 0.8 && hv(it.ll, endPt) <= 1.2) {
+        it.isDest = true;
+      }
+    }
+  }
+  if (!hasMarkedOrigin) {
+    const fb = dayRevealMarkers.find(it => it.isBase && it.firstBase);
+    if (fb && !fb.isDest) fb.isOrigin = true;
+  }
+
+  _activeRouteCtx = {
+    key: dayKey,
+    routeGrp,
+    plan,
+    layers: routeGrp._routeLayers,
+    origOp: routeGrp._routeOrigOp
+  };
+  const onDayProgress = setupProgressiveReveal(dayRevealMarkers, plan);
+  animateRoutePlan(S.map, plan, {
+    key: dayKey,
+    anim,
+    onBeforeRun: () => retrimRoutes(true),
+    onProgress: onDayProgress,
+    onCommit: () => {
+      if (!S.map || !S.lyrRoute) return;
+      if (!S.lyrRoute.hasLayer(routeGrp)) routeGrp.addTo(S.lyrRoute);
+      retrimRoutes(true);
+    }
+  });
+  if (prevHl && prevHl.key === dayKey) {
+    highlightTimelineRange(prevHl.key, prevHl.range);
+  }
+  if (prevScrub && prevScrub.key === dayKey) {
+    setRouteScrub(prevScrub.key, prevScrub);
+  }
   if (!anim || RM()) schedDeclutter(0);
+}
+
+// Editorial #pop builders: clean hairline info rows, zero "Бесплатно" badges, zero duplicated booking text,
+// natural "на двоих" & pass phrasing, separate Меню/Сайт buttons, and Google Maps driving directions on parking.
+function stripPopFreeBadge(str) {
+  const s = String(str || '').trim();
+  if (!s || /^бесплатно$/i.test(s)) return '';
+  return s.replace(/<span class="pop-badge free">Бесплатно<\/span>/g, '').trim();
+}
+
+function formatPopPrice(str) {
+  let s = stripPopFreeBadge(str);
+  if (!s) return '';
+  s = s.replace(/\s*\/\s*2(?=$|[\s.,;·)])(?!\s*(?:ч(?:ас|\.)?|мин|дн|сут|км|м\b|чел))/gi, ' на двоих');
+  s = s.replace(/^В\s+пассе\s+((?:~|≈)?(?:CHF|€|₺|\d))/i, 'По пассу · $1');
+  return s.replace(/\s{2,}/g, ' ').trim();
+}
+
+function normLinkUrl(u) {
+  return String(u || '')
+    .trim()
+    .replace(/\/+$/, '')
+    .toLowerCase();
+}
+
+function stripBookedPrefix(text) {
+  return String(text || '')
+    .replace(/^(?:✅\s*)?забронирован[оа]?\b[^·.\n]*(?:[·.]\s*)?/i, '')
+    .replace(/^(?:✅\s*)?заброн\.?\b[^·.\n]*(?:[·.]\s*)?/i, '')
+    .trim();
+}
+
+function popRow({ ic, label, val = '', note = '', rawNote = false }) {
+  const cleanVal = formatPopPrice(val);
+  const noteStr = rawNote ? String(note || '').trim() : formatPopPrice(note);
+  if (!label && !cleanVal && !noteStr) return '';
+  const valHtml = cleanVal ? `<span class="pop-rv">${escH(cleanVal)}</span>` : '';
+  const noteHtml = noteStr ? `<div class="pop-rn">${rawNote ? noteStr : escH(noteStr)}</div>` : '';
+  return `<div class="pop-row"><span class="pop-ri">${svgI(ic, '')}</span><div class="pop-rm"><div class="pop-rt"><span class="pop-rl">${escH(label)}</span>${valHtml}</div>${noteHtml}</div></div>`;
+}
+
+function popBtn({ href, ic, label, primary = false, title = '', aria = '' }) {
+  if (!href) return '';
+  const cls = primary ? 'pop-btn pop-btn-p' : 'pop-btn';
+  const tAttr = title ? ` title="${escAttr(title)}"` : '';
+  const aAttr = aria ? ` aria-label="${escAttr(aria)}"` : '';
+  return `<a class="${cls}" href="${escAttr(href)}" target="_blank" rel="noopener"${tAttr}${aAttr}>${svgI(ic, '')}${escH(label)}</a>`;
+}
+
+function buildPopHtml({ icon, title, sub = '', desc = '', rawDesc = false, rows = [], acts = [] }) {
+  const rowsHtml = rows.filter(Boolean).join('');
+  const actsHtml = acts.filter(Boolean).join('');
+  const subHtml = sub ? `<div class="pop-sub">${escH(sub)}</div>` : '';
+  const descStr = String(desc || '').trim();
+  const descHtml = descStr ? `<p class="pop-desc">${rawDesc ? descStr : escH(descStr)}</p>` : '';
+  return `<div class="pop-in"><div class="pop-hd"><div class="pic">${svgI(icon || 'pin', '')}</div><div class="pop-ttl"><h3>${escH(title)}</h3>${subHtml}</div><button class="px" type="button" aria-label="Закрыть">${svgI('x', '')}</button></div>${descHtml}${rowsHtml ? `<div class="pop-rows">${rowsHtml}</div>` : ''}${actsHtml ? `<div class="pop-acts">${actsHtml}</div>` : ''}</div>`;
+}
+
+function buildTicketRow(name, legacyPr, hasPark, icon, tktObj = null) {
+  const isFood = icon === 'fod' || icon === 'cof';
+  const t = tktObj || (name && D.TICKET && D.TICKET[name]) || null;
+  if (t) {
+    const p = formatPopPrice(t.p);
+    const isPureFree = !!t.f && (!p || /^0\s*(?:€|eur|chf|huf|ft|₺|try|tl)?$/i.test(p));
+    const booked = /заброн|бронь|^✓/i.test(p);
+    const noteParts = [];
+    const dNote = booked ? stripBookedPrefix(t.d) : String(t.d || '').trim();
+    const nNote = booked ? stripBookedPrefix(t.n) : String(t.n || '').trim();
+    if (dNote) noteParts.push(dNote);
+    if (nNote && (!dNote || !dNote.toLowerCase().includes(nNote.toLowerCase()))) noteParts.push(nNote);
+    const note = noteParts.join(' · ');
+    if (isPureFree) {
+      if (!note) return { html: '', booked: false };
+      return { html: popRow({ ic: 'tkt', label: 'Вход', val: '', note }), booked: false };
+    }
+    const label = isFood ? 'Чек' : t.f ? 'Вход' : t.r === 0 ? 'Билет (опц.)' : 'Билет';
+    if (!p && !note) return { html: '', booked: false };
+    return { html: popRow({ ic: isFood ? icon : 'tkt', label, val: p, note }), booked };
+  }
+
+  const pr = formatPopPrice(legacyPr);
+  if (!pr) return { html: '', booked: false };
+  const booked = /заброн|бронь|^✓/i.test(pr);
+  if (isFood && !/^бесплатно\b/i.test(pr)) {
+    const m = pr.match(
+      /^((?:~|≈)?(?:(?:€|CHF|₺)\s*[\d.,–-]+|[\d.,–-]+\s*(?:₺|TL|TRY)))(?:\s*\(([^)]+)\))?\s*(на двоих)?(?:\s*\((.+)\))?$/i
+    );
+    if (m) {
+      const val = m[1].trim() + (m[3] ? ' на двоих' : '');
+      const subs = [];
+      if (m[2]) subs.push(m[2].trim());
+      if (m[4]) subs.push(m[4].trim());
+      return { html: popRow({ ic: icon, label: 'Чек', val, note: subs.join(' · ') }), booked };
+    }
+    return { html: popRow({ ic: icon, label: 'Чек', val: pr.length <= 28 ? pr : '', note: pr.length > 28 ? pr : '' }), booked };
+  }
+  if (/^бесплатно\b/i.test(pr)) {
+    let rest = pr
+      .replace(/^бесплатно\s*[;,:·-]?\s*/i, '')
+      .replace(/^\((.*)\)$/, '$1')
+      .trim();
+    if (
+      hasPark &&
+      /(?:парковк|гараж|parkhaus|parkplatz|congressgarage|filler|\bp[1-4]\b)/i.test(rest) &&
+      !/(?:обед|кораблик|поезд|шахт|билет|турникет|башн|лифт|штамп|закрыт)/i.test(rest)
+    ) {
+      rest = '';
+    }
+    if (!rest) return { html: '', booked: false };
+    return { html: popRow({ ic: 'tkt', label: 'Вход', val: '', note: rest }), booked: false };
+  }
+  return {
+    html: popRow({
+      ic: 'tkt',
+      label: 'Стоимость',
+      val: pr.length <= 28 ? pr : '',
+      note: pr.length > 28 ? pr : ''
+    }),
+    booked
+  };
+}
+
+function buildParkRow(pk, pki, titleOverride = '') {
+  if (!pk && !pki) return '';
+  const pName = titleOverride || (pki && pki.n) || 'Парковка рядом';
+  const paid = pki ? pki.paid : null;
+  const rawPrice = pki && pki.p ? String(pki.p).trim() : '';
+  const pPrice = stripPopFreeBadge(rawPrice);
+  const pNote = pki && pki.note ? String(pki.note).trim() : '';
+  const isFree = paid === 0 || paid === false;
+
+  let val = '';
+  const notes = [];
+  if (paid === 1 || paid === true) {
+    if (pPrice && pPrice.length <= 28) {
+      val = pPrice;
+    } else if (pPrice) {
+      val = parkShortPrice(pPrice, 24) || 'Платная';
+      notes.push(pPrice);
+    } else {
+      val = 'Платная';
+    }
+  } else if (isFree) {
+    if (rawPrice && !/^бесплатно$/i.test(rawPrice)) {
+      const cleaned = rawPrice
+        .replace(/^бесплатно\s*/i, '')
+        .replace(/^\((.*)\)$/, '$1')
+        .trim();
+      if (cleaned) notes.push(cleaned);
+    }
+  } else if (pPrice) {
+    if (pPrice.length <= 28) {
+      val = pPrice;
+    } else {
+      val = parkShortPrice(pPrice, 24) || '';
+      notes.push(pPrice);
+    }
+  }
+  if (pNote && !notes.some(x => x.toLowerCase() === pNote.toLowerCase())) {
+    notes.push(pNote);
+  }
+  const note = notes.join(' · ');
+  if (titleOverride && !val && !note) return '';
+  if (!val && !note && pName === 'Парковка рядом') return '';
+  return popRow({ ic: 'pkg', label: pName, val, note });
+}
+
+function parkDirHref({ ll, u, q } = {}) {
+  if (Array.isArray(ll) && ll.length >= 2 && Number.isFinite(Number(ll[0])) && Number.isFinite(Number(ll[1]))) {
+    return `https://www.google.com/maps/dir/?api=1&destination=${Number(ll[0])},${Number(ll[1])}&travelmode=driving`;
+  }
+  if (typeof u === 'string' && u) {
+    const mAt = u.match(/@([-+]?\d+\.\d+),([-+]?\d+\.\d+)/);
+    if (mAt) {
+      return `https://www.google.com/maps/dir/?api=1&destination=${mAt[1]},${mAt[2]}&travelmode=driving`;
+    }
+    const mCoord = u.match(/[?&](?:destination|query|q)=([-+]?\d+\.\d+)(?:,|%2C)([-+]?\d+\.\d+)/i);
+    if (mCoord) {
+      return `https://www.google.com/maps/dir/?api=1&destination=${mCoord[1]},${mCoord[2]}&travelmode=driving`;
+    }
+    try {
+      const parsed = new URL(u);
+      const dest = parsed.searchParams.get('destination') || parsed.searchParams.get('query') || parsed.searchParams.get('q');
+      if (dest && dest.trim()) {
+        return `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(dest.trim())}&travelmode=driving`;
+      }
+    } catch (e) {}
+  }
+  const destQ = String(q || 'Parking')
+    .replace(/\([^)]*\d+\.\d+[^)]*\)/g, '')
+    .trim();
+  return `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(destQ || 'Parking')}&travelmode=driving`;
 }
 
 // Popover rendering & GPU translate3d positioning (zero per-frame layout reflows)
@@ -2004,29 +3533,46 @@ export async function showPop(bi, si) {
       const dk = bi.d || '';
       pop.dataset.vp = '1';
       selVp(v.id);
-      const tB =
-        v.t === 'quick'
-          ? '<span class="vp-b vp-q">По пути · 5–15 мин</span>'
-          : '<span class="vp-b vp-o">Дольше / в запас</span>';
-      const dayB = dk ? `<span class="vp-b vp-d">${escH(dk)}</span>` : '';
-      const tktHtml = v.tkt ? renderTicketObj(v.tkt, 'cam') : '';
+      const vpTag = v.t === 'quick' ? 'По пути · 5–15 мин' : 'Дольше / в запас';
+      const sub = [!S.DAY && dk ? dk : '', vpTag].filter(Boolean).join(' · ');
       const pkObj = vpParkObj(v);
-      const pkHtml = pkObj ? renderParkBox(v.pk, pkObj) : '';
-      const pkBtn =
+      const tktRes = v.tkt ? buildTicketRow(null, null, !!pkObj, 'cam', v.tkt) : { html: '', booked: false };
+      const rows = [
+        v.det ? popRow({ ic: 'car', label: 'Заезд', note: v.det }) : '',
+        tktRes.html,
+        pkObj ? buildParkRow(v.pk, pkObj) : '',
+        v.win ? popRow({ ic: 'srise', label: 'Свет и зима', note: v.win }) : ''
+      ];
+      const pkDir =
         v.pku || v.pk
-          ? `<a class="btn btn-secondary" href="${escAttr(vpParkUrl(v))}" target="_blank" rel="noopener">${svgI('car')}К парковке</a>`
+          ? parkDirHref({
+              ll: v.pk || (pkObj && pkObj.ll),
+              u: v.pku,
+              q: v.pkq || (pkObj && pkObj.n) || v.pkn || v.en || v.n
+            })
           : '';
       const vHost = v.site ? siteHost(v.site) : '';
       const vSiteLbl = v.sitel || 'Официальный сайт';
-      const siteBtn = v.site
-        ? `<a class="btn btn-secondary" href="${escAttr(v.site)}" target="_blank" rel="noopener" title="${escAttr(vSiteLbl)}${vHost ? ' · ' + escAttr(vHost) : ''}">${svgI('web')}Сайт</a>`
-        : '';
-      pop.innerHTML = `<div class="pic">${svgI('cam', '')}</div><div class="pop-main"><h3>${escH(v.n)}</h3><div class="vp-badges">${tB}${dayB}</div>${v.det ? `<p class="pop-meta"><span class="drv">${escH(v.det)}</span></p>` : ''}${tktHtml}${pkHtml}${v.cam ? `<p class="pop-desc">${escH(v.cam)}</p>` : ''}${v.win ? `<p class="pop-tip"><b>Свет и зима:</b> ${escH(v.win)}</p>` : ''}<div class="hl"><a class="btn btn-secondary" href="${escAttr(vpMapUrl(v))}" target="_blank" rel="noopener">${svgI('pin')}Google Maps</a>${pkBtn}${siteBtn}</div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
+      const acts = [
+        popBtn({ href: vpMapUrl(v), ic: 'pin', label: 'Google Maps', primary: true }),
+        popBtn({ href: pkDir, ic: 'car', label: 'Парковка' }),
+        popBtn({
+          href: v.site,
+          ic: 'web',
+          label: 'Сайт',
+          title: `${vSiteLbl}${vHost ? ' · ' + vHost : ''}`
+        })
+      ];
+      pop.innerHTML = buildPopHtml({ icon: 'cam', title: v.n, sub, desc: v.cam || '', rows, acts });
     } else if (bi.xf) {
-      let hubBody = '';
-      let extraBtns = '';
-      let hasHubDesc = false;
+      const rows = [];
+      const acts = [];
+      let desc = bi.ds || '';
+      let rawDesc = false;
       let xMap = bi.u || gSearchU(String(bi.n || '').replace(/^Пересадка\s*·\s*/, ''));
+      let pkBtnHtml = '';
+      let menuBtnHtml = '';
+      let siteBtnHtml = '';
       if (bi.hub && bi.hub.s) {
         const hs = bi.hub.s;
         const hName = hs[0];
@@ -2034,31 +3580,64 @@ export async function showPop(bi, si) {
         const pki = getParkData(hName, pk);
         const hd = D.DESC[hName];
         const pr = D.PRICE[hName];
-        const site = (D.SITE && D.SITE[hName]) || (D.MENU && D.MENU[hName]) || '';
+        const site = (D.SITE && D.SITE[hName]) || '';
+        const rawMenu = (D.MENU && D.MENU[hName]) || '';
+        const menu = rawMenu && (!site || normLinkUrl(rawMenu) !== normLinkUrl(site)) ? rawMenu : '';
         const siteMeta = (D.SITE_LABEL && D.SITE_LABEL[hName]) || 'Официальный сайт';
-        hubBody += renderTicket(hName, pr, !!(pk || pki), hs[3]);
-        hubBody += renderParkBox(pk, pki);
+        const tktRes = buildTicketRow(hName, pr, !!(pk || pki), hs[3]);
+        if (tktRes.html) rows.push(tktRes.html);
+        const pkRowHtml = buildParkRow(pk, pki);
+        if (pkRowHtml) rows.push(pkRowHtml);
         if (hd && hd[1]) {
-          hubBody += `<p class="pop-desc">${hd[1]}</p>`;
-          hasHubDesc = true;
+          desc = tktRes.booked ? stripBookedPrefix(hd[1]) : hd[1];
+          rawDesc = true;
         }
         if (hd && hd[2]) {
-          const tipLbl =
-            hs[3] === 'fod' || hs[3] === 'cof' || hs[3] === 'mnt' || hs[3] === 'trn' || hs[3] === 'car' || hs[3] === 'pln'
-              ? 'Важно:'
-              : 'Интересно:';
-          hubBody += `<p class="pop-tip"><b>${tipLbl}</b> ${hd[2]}</p>`;
+          const isImp =
+            hs[3] === 'fod' || hs[3] === 'cof' || hs[3] === 'mnt' || hs[3] === 'trn' || hs[3] === 'car' || hs[3] === 'pln';
+          rows.push(popRow({ ic: isImp ? 'chk' : 'eye', label: isImp ? 'Важно' : 'Интересно', note: hd[2], rawNote: true }));
         }
         xMap = gm(hs) || xMap;
-        const host = site ? siteHost(site) : '';
+        if (pk || (pki && (pki.ll || pki.u || pki.q || pki.n))) {
+          const hPkHref = parkDirHref({
+            ll: (pki && pki.ll) || pk,
+            u: pki && pki.u,
+            q: (pki && (pki.q || pki.n)) || 'Parking ' + hName
+          });
+          pkBtnHtml = popBtn({ href: hPkHref, ic: 'car', label: 'Парковка' });
+        }
+        if (menu) {
+          const mHost = siteHost(menu);
+          menuBtnHtml = popBtn({
+            href: menu,
+            ic: 'fod',
+            label: 'Меню',
+            title: `Меню${mHost ? ' · ' + mHost : ''}`
+          });
+        }
         if (site) {
-          extraBtns += `<a class="btn btn-secondary" href="${escAttr(site)}" target="_blank" rel="noopener" title="${escAttr(siteMeta)}${host ? ' · ' + escAttr(host) : ''}">${svgI('web')}Сайт</a>`;
+          const host = siteHost(site);
+          siteBtnHtml = popBtn({
+            href: site,
+            ic: 'web',
+            label: 'Сайт',
+            title: `${siteMeta}${host ? ' · ' + host : ''}`
+          });
         }
       }
-      pop.innerHTML = `<div class="pic">${svgI('xf', '')}</div><div class="pop-main"><h3>${escH(bi.n)}</h3><p class="pop-meta"><b>${escH(bi.d)}</b> · <span class="drv">${escH(bi.dr)}</span></p>${!hasHubDesc && bi.ds ? `<p class="pop-desc">${escH(bi.ds)}</p>` : ''}${hubBody}<div class="hl"><a class="btn btn-secondary" href="${escAttr(xMap)}" target="_blank" rel="noopener">${svgI('pin')}Google Maps</a>${extraBtns}</div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
+      acts.push(popBtn({ href: xMap, ic: 'pin', label: 'Google Maps', primary: true }), pkBtnHtml, menuBtnHtml, siteBtnHtml);
+      const sub = [!S.DAY && bi.d ? bi.d : '', bi.dr].filter(Boolean).join(' · ');
+      pop.innerHTML = buildPopHtml({ icon: 'xf', title: bi.n, sub, desc, rawDesc, rows, acts });
     } else if (bi.mid) {
       const mMap = gSearchU(bi.n);
-      pop.innerHTML = `<div class="pic">${svgI(bi.ic || 'cbl', '')}</div><div class="pop-main"><h3>${escH(bi.n)}</h3><p class="pop-meta"><b>${escH(bi.d)}</b> · <span class="drv">${escH(bi.dr)}</span></p><p class="pop-desc">${escH(bi.ds)}</p><div class="hl"><a class="btn btn-secondary" href="${escAttr(mMap)}" target="_blank" rel="noopener">${svgI('pin')}На карте</a></div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
+      const sub = [!S.DAY && bi.d ? bi.d : '', bi.dr].filter(Boolean).join(' · ');
+      pop.innerHTML = buildPopHtml({
+        icon: bi.ic || 'cbl',
+        title: bi.n,
+        sub,
+        desc: bi.ds || '',
+        acts: [popBtn({ href: mMap, ic: 'pin', label: 'Google Maps', primary: true })]
+      });
     } else {
       const pki = getParkData(bi.s, ll);
       const pkData =
@@ -2076,27 +3655,35 @@ export async function showPop(bi, si) {
       title = pkTitle;
       const pkQ = (pkData && pkData.q) || bi.q || pkTitle;
       const pkUrl = bi.u || (pkData && pkData.u) || gSearchU(pkQ);
-      const gNav = gDirU(pkQ);
+      const gNav = parkDirHref({ ll: (pkData && pkData.ll) || ll, u: bi.u || (pkData && pkData.u), q: pkQ });
       const subMeta =
         bi.dr && bi.dr !== pkTitle && !pkTitle.includes(bi.dr)
           ? bi.dr
           : bi.s
             ? nm(bi.s)
             : 'Парковка';
-      const pkBox =
-        pkData && (pkData.p || pkData.paid != null || pkData.note)
-          ? renderParkBox(ll, pkData, 'Тариф парковки')
-          : '';
-      const rawDesc = bi.near && pkBox ? `Парковка для: ${bi.near}.` : bi.ds || '';
+      const sub = [!S.DAY && bi.d ? bi.d : '', subMeta].filter(Boolean).join(' · ');
+      const pkRowHtml = pkData ? buildParkRow(ll, pkData, 'Тариф парковки') : '';
+      const rawDesc = bi.near && pkRowHtml ? `Парковка для: ${bi.near}.` : bi.ds || '';
       const noteLow = ((pkData && pkData.note) || '').toLowerCase();
       const descDup =
-        pkBox &&
+        pkRowHtml &&
         !bi.near &&
         rawDesc &&
         (noteLow.includes(rawDesc.toLowerCase()) ||
           (rawDesc.toLowerCase().includes(pkTitle.toLowerCase()) && (!noteLow || rawDesc.toLowerCase().includes(noteLow))));
       const descTxt = descDup ? '' : rawDesc;
-      pop.innerHTML = `<div class="pic">${svgI('pkg', '')}</div><div class="pop-main"><h3>${escH(pkTitle)}</h3><p class="pop-meta"><b>${escH(bi.d)}</b> · <span class="drv">${escH(subMeta)}</span></p>${pkBox}${descTxt ? `<p class="pop-desc">${escH(descTxt)}</p>` : ''}<div class="hl"><a class="btn btn-secondary" href="${escAttr(gNav)}" target="_blank" rel="noopener">${svgI('car')}Навигатор</a><a class="btn btn-secondary" href="${escAttr(pkUrl)}" target="_blank" rel="noopener">${svgI('pin')}На карте</a></div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
+      pop.innerHTML = buildPopHtml({
+        icon: 'pkg',
+        title: pkTitle,
+        sub,
+        desc: descTxt,
+        rows: [pkRowHtml],
+        acts: [
+          popBtn({ href: gNav, ic: 'car', label: 'Маршрут', primary: true }),
+          popBtn({ href: pkUrl, ic: 'pin', label: 'На карте' })
+        ]
+      });
     }
   } else {
     const b = D.B[bi];
@@ -2108,41 +3695,59 @@ export async function showPop(bi, si) {
     const pk = D.PARK[s[0]];
     const pki = getParkData(s[0], pk);
     const isFood = s[3] === 'fod' || s[3] === 'cof';
-    const siteAudit = D.SITE && D.SITE[s[0]];
-    const siteMenu = D.MENU && D.MENU[s[0]];
-    const site = siteAudit || siteMenu || '';
+    const site = (D.SITE && D.SITE[s[0]]) || '';
+    const rawMenu = (D.MENU && D.MENU[s[0]]) || '';
+    const menu = rawMenu && (!site || normLinkUrl(rawMenu) !== normLinkUrl(site)) ? rawMenu : '';
     const siteMeta = (D.SITE_LABEL && D.SITE_LABEL[s[0]]) || 'Официальный сайт';
-    const siteLbl = isFood || (!siteAudit && siteMenu) ? 'Сайт / меню' : 'Сайт';
     const d = D.DESC[s[0]];
     const pr = D.PRICE[s[0]];
-    let body = '';
-    body += renderTicket(s[0], pr, !!(pk || pki), s[3]);
-    body += renderParkBox(pk, pki);
-    if (d) {
-      if (d[1]) body += `<p class="pop-desc">${d[1]}</p>`;
-      const tipLbl =
-        isFood || s[3] === 'mnt' || s[3] === 'trn' || s[3] === 'car' || s[3] === 'pln'
-          ? 'Важно:'
-          : 'Интересно:';
-      if (d[2]) body += `<p class="pop-tip"><b>${tipLbl}</b> ${d[2]}</p>`;
+    const tktRes = buildTicketRow(s[0], pr, !!(pk || pki), s[3]);
+    const cleanLoc = tktRes.booked ? stripBookedPrefix(s[5]) : String(s[5] || '').trim();
+    const fallbackLoc = en ? 'по дороге в ' + shortN(b.n) : shortN(b.n);
+    const sub = [!S.DAY && s[4] ? s[4] : '', cleanLoc || fallbackLoc].filter(Boolean).join(' · ');
+    const rawDescStr = d && d[1] ? (tktRes.booked ? stripBookedPrefix(d[1]) : d[1]) : '';
+    const rows = [tktRes.html, buildParkRow(pk, pki)];
+    if (d && d[2]) {
+      const isImp = isFood || s[3] === 'mnt' || s[3] === 'trn' || s[3] === 'car' || s[3] === 'pln';
+      rows.push(popRow({ ic: isImp ? 'chk' : 'eye', label: isImp ? 'Важно' : 'Интересно', note: d[2], rawNote: true }));
     }
-    const pkHref =
-      (pki && pki.u) ||
-      (pki && pki.q
-        ? gSearchU(pki.q)
-        : pki && pki.n
-          ? gSearchU(pki.n)
-          : pk
-            ? gSearchU('Parking ' + s[0])
-            : '');
-    const navBtn = pkHref
-      ? `<a class="btn btn-secondary" href="${escAttr(pkHref)}" target="_blank" rel="noopener">${svgI('car')}К парковке</a>`
+    const hasPark = !!(pk || (pki && (pki.ll || pki.u || pki.q || pki.n)));
+    const pkHref = hasPark
+      ? parkDirHref({
+          ll: (pki && pki.ll) || pk,
+          u: pki && pki.u,
+          q: (pki && (pki.q || pki.n)) || 'Parking ' + s[0]
+        })
       : '';
     const host = site ? siteHost(site) : '';
-    const siteBtn = site
-      ? `<a class="btn btn-secondary" href="${escAttr(site)}" target="_blank" rel="noopener" title="${escAttr(siteMeta)}${host ? ' · ' + escAttr(host) : ''}" aria-label="${escAttr(siteMeta)}${host ? ' ' + escAttr(host) : ''}">${svgI('web')}${siteLbl}</a>`
-      : '';
-    pop.innerHTML = `<div class="pic">${svgI(s[3], '')}</div><div class="pop-main"><h3>${escH(title)}</h3><p class="pop-meta"><b>${escH(s[4])}</b> · <span class="drv">${escH(s[5])}</span></p>${body}<p class="pop-base">${en ? 'по дороге в' : 'база'}: ${escH(b.n)}</p><div class="hl"><a class="btn btn-secondary" href="${escAttr(gm(s))}" target="_blank" rel="noopener">${svgI('pin')}Google Maps</a>${navBtn}${siteBtn}</div></div><button class="x" aria-label="Закрыть">${svgI('x', '')}</button>`;
+    const menuHost = menu ? siteHost(menu) : '';
+    const acts = [
+      popBtn({ href: gm(s), ic: 'pin', label: 'Google Maps', primary: true }),
+      popBtn({ href: pkHref, ic: 'car', label: 'Парковка' }),
+      popBtn({
+        href: menu,
+        ic: 'fod',
+        label: 'Меню',
+        title: `Меню${menuHost ? ' · ' + menuHost : ''}`,
+        aria: `Меню${menuHost ? ' ' + menuHost : ''}`
+      }),
+      popBtn({
+        href: site,
+        ic: 'web',
+        label: 'Сайт',
+        title: `${siteMeta}${host ? ' · ' + host : ''}`,
+        aria: `${siteMeta}${host ? ' ' + host : ''}`
+      })
+    ];
+    pop.innerHTML = buildPopHtml({
+      icon: s[3] || 'pin',
+      title,
+      sub,
+      desc: rawDescStr,
+      rawDesc: true,
+      rows,
+      acts
+    });
   }
 
   if (S.SELT) map.removeLayer(S.SELT);
@@ -2158,7 +3763,7 @@ export async function showPop(bi, si) {
 
   S.POPLL = ll;
   if (!wasOpen) pop.classList.add('on');
-  const closeBtn = pop.querySelector('.x');
+  const closeBtn = pop.querySelector('.px, .x');
   if (closeBtn) closeBtn.onclick = closePop;
 
   const W = innerWidth;

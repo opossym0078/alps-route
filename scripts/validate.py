@@ -22,6 +22,7 @@ VALID_CC = {"fr", "de", "ch", "li", "at", "it", "hu", "tr"}
 VALID_LIFT_KIND = {"lift", "snow", "boat"}
 VALID_WALK_KIND = {"walk", "xfer"}
 VALID_SEG_KIND = {"car", "rail", "metro", "bus", "xfer"}
+VALID_ELEV_MODE = {"car", "rail", "metro", "bus", "walk", "lift", "boat", "snow"}
 KEY_LIFT_KEYWORDS = (
     "sass pordoi",
     "salzbergbahn",
@@ -1568,9 +1569,9 @@ def validate_trip_bundle(v: Validator, trip: dict[str, Any], data_dir: Path) -> 
     )
 
     # --- C5. routes.json schema, polylines, dedup & country splits ---
-    for req_key in ("version", "encoding", "polylines", "routes", "dayr", "stripGrad", "walk", "lift", "legl", "xfer", "elev"):
+    for req_key in ("version", "encoding", "polylines", "routes", "dayr", "stripGrad", "walk", "lift", "legl", "xfer", "elev", "timeline"):
         v.check(req_key in routes_doc, f"C[{trip_id}]: routes.json missing key {req_key!r}")
-    if not all(k in routes_doc for k in ("polylines", "routes", "dayr", "walk", "lift", "xfer", "elev")):
+    if not all(k in routes_doc for k in ("polylines", "routes", "dayr", "walk", "lift", "xfer", "elev", "timeline")):
         return
 
     v.check(routes_doc["version"] == 1, f"C[{trip_id}]: routes.json version expected 1, got {routes_doc['version']!r}")
@@ -1585,6 +1586,7 @@ def validate_trip_bundle(v: Validator, trip: dict[str, Any], data_dir: Path) -> 
     legl: dict[str, list[dict[str, Any]]] = routes_doc["legl"]
     xfer: dict[str, list[dict[str, Any]]] = routes_doc["xfer"]
     elev: dict[str, dict[str, Any]] = routes_doc["elev"]
+    timeline: dict[str, list[Any]] = routes_doc["timeline"]
 
     v.check(len(routes_arr) == len(bases), f"C[{trip_id}]: Expected {len(bases)} routes in routes.json, got {len(routes_arr)}")
     v.check(len(dayr) == len(dayplan), f"C[{trip_id}]: Expected {len(dayplan)} days in dayr, got {len(dayr)}")
@@ -2135,24 +2137,195 @@ def validate_trip_bundle(v: Validator, trip: dict[str, Any], data_dir: Path) -> 
                 f"D[{trip_id}]: L_END.leg.t ({end_min}) disagrees with dayr[{end_day!r}].min ({dayr[end_day]['min']})",
             )
 
-    # --- D6. ELEV Sync ---
+    # --- D6a. Timeline Continuity, Anchors & 100% Active Geometry Coverage ---
+    if v.check(isinstance(timeline, dict), f"D[TL][{trip_id}]: routes.json 'timeline' must be an object"):
+        tl_missing = sorted(set(dayplan.keys()) - set(timeline.keys()))
+        tl_orphans = sorted(set(timeline.keys()) - set(dayplan.keys()))
+        v.check(not tl_missing, f"D[TL][{trip_id}]: timeline missing day(s): {tl_missing}")
+        v.check(not tl_orphans, f"D[TL][{trip_id}]: timeline has orphan day(s) not in DAYPLAN: {tl_orphans}")
+
+        mvd_set = set(mvd)
+        first_day = base_days[0] if base_days else next(iter(dayplan))
+        last_day = end_day or (base_days[-1] if base_days else None)
+
+        for d, dp in dayplan.items():
+            steps = timeline.get(d)
+            if not v.check(isinstance(steps, list) and len(steps) > 0, f"D[TL][{trip_id}]: timeline[{d!r}] must be a non-empty list"):
+                continue
+
+            d_segs = [
+                decoded_polys[sg["ref"]]
+                for sg in dayr.get(d, {}).get("s", [])
+                if sg.get("ref") in decoded_polys
+            ]
+            d_walks = [(wk, wpts) for _, wk, wpts in decoded_walks if wk.get("d") == d]
+            d_lifts = [(lf, lpts) for _, lf, lpts in decoded_lifts if lf.get("d") == d]
+
+            cov_s = [set() for _ in d_segs]
+            cov_w = [set() for _ in d_walks]
+            cov_l = [set() for _ in d_lifts]
+
+            bi = dp.get("b", 0)
+            if d == first_day:
+                morning_orig = itin["AIR_IN"]
+            elif d in mvd_set and bi > 0:
+                morning_orig = bases[bi - 1]["ll"]
+            else:
+                morning_orig = bases[bi]["ll"]
+            evening_dest = itin["AIR_OUT"] if d == last_day else bases[bi]["ll"]
+
+            prev_ep: list[float] | None = None
+            first_sp: list[float] | None = None
+            last_ep: list[float] | None = None
+
+            for si, st in enumerate(steps):
+                if not v.check(
+                    isinstance(st, list) and len(st) in (2, 3, 4),
+                    f"D[TL][{trip_id}]: timeline[{d!r}][{si}] invalid tuple shape: {st!r}",
+                ):
+                    continue
+                kind = st[0]
+                idx = st[1]
+                if not v.check(
+                    kind in ("s", "w", "l") and isinstance(idx, int) and not isinstance(idx, bool),
+                    f"D[TL][{trip_id}]: timeline[{d!r}][{si}] invalid ref kind/index: {st!r}",
+                ):
+                    continue
+
+                if kind == "s":
+                    ok_idx = 0 <= idx < len(d_segs)
+                    pts = d_segs[idx] if ok_idx else []
+                    cov_arr = cov_s
+                elif kind == "w":
+                    ok_idx = 0 <= idx < len(d_walks)
+                    pts = d_walks[idx][1] if ok_idx else []
+                    cov_arr = cov_w
+                else:
+                    ok_idx = 0 <= idx < len(d_lifts)
+                    pts = d_lifts[idx][1] if ok_idx else []
+                    cov_arr = cov_l
+
+                if not v.check(
+                    ok_idx and len(pts) >= 2,
+                    f"D[TL][{trip_id}]: timeline[{d!r}][{si}] ref ({kind!r}, {idx}) out of bounds",
+                ):
+                    continue
+
+                n_pts = len(pts)
+                if len(st) == 2:
+                    a, b = 0, n_pts - 1
+                elif len(st) == 3:
+                    if not v.check(
+                        isinstance(st[2], int) and not isinstance(st[2], bool) and st[2] == -1,
+                        f"D[TL][{trip_id}]: timeline[{d!r}][{si}] 3-tuple flag must be -1, got {st[2]!r}",
+                    ):
+                        continue
+                    a, b = n_pts - 1, 0
+                else:
+                    a, b = st[2], st[3]
+                    ok_slice = (
+                        isinstance(a, int)
+                        and not isinstance(a, bool)
+                        and isinstance(b, int)
+                        and not isinstance(b, bool)
+                        and 0 <= a < n_pts
+                        and 0 <= b < n_pts
+                        and a != b
+                    )
+                    if not v.check(
+                        ok_slice,
+                        f"D[TL][{trip_id}]: timeline[{d!r}][{si}] slice [{a!r}, {b!r}] invalid for len={n_pts}",
+                    ):
+                        continue
+
+                lo, hi = min(a, b), max(a, b)
+                cov_arr[idx].update(range(lo, hi))
+
+                sp, ep = pts[a], pts[b]
+                if first_sp is None:
+                    first_sp = sp
+                last_ep = ep
+                if prev_ep is not None:
+                    junc_m = hv(prev_ep, sp)
+                    v.check(
+                        junc_m <= 150.0,
+                        f"D[TL][{trip_id}]: timeline[{d!r}] step {si - 1}->{si} junction gap {junc_m:.1f} m > 150 m",
+                    )
+                prev_ep = ep
+
+            if first_sp is not None:
+                d_start = hv(morning_orig, first_sp)
+                v.check(
+                    d_start <= 150.0,
+                    f"D[TL][{trip_id}]: timeline[{d!r}] start is {d_start:.1f} m from morning origin (limit <= 150 m)",
+                )
+            if last_ep is not None:
+                d_end = hv(evening_dest, last_ep)
+                v.check(
+                    d_end <= 150.0,
+                    f"D[TL][{trip_id}]: timeline[{d!r}] end is {d_end:.1f} m from evening destination (limit <= 150 m)",
+                )
+
+            # 100% edge coverage of every non-alt day segment/walk/lift
+            for si_g, pts in enumerate(d_segs):
+                v.check(
+                    len(cov_s[si_g]) == len(pts) - 1,
+                    f"D[TL][{trip_id}]: timeline[{d!r}] covers {len(cov_s[si_g])}/{len(pts) - 1} edges of dayr.s[{si_g}]",
+                )
+            for wi_g, (wk, pts) in enumerate(d_walks):
+                # Exempt the documented Grindelwald Terminal BOB<->Männlichenbahn alternative xfer connector on 24.01
+                is_alt_24_xfer = (
+                    is_eurotour
+                    and d == "24.01"
+                    and wk.get("kind") == "xfer"
+                    and pt_to_poly_m(OSM_GRINDELWALD_TERMINAL_GONDOLA, pts) <= 120.0
+                    and pt_to_poly_m(OSM_GRINDELWALD_TERMINAL_BOB, pts) <= 120.0
+                )
+                if is_alt_24_xfer:
+                    continue
+                v.check(
+                    len(cov_w[wi_g]) == len(pts) - 1,
+                    f"D[TL][{trip_id}]: timeline[{d!r}] covers {len(cov_w[wi_g])}/{len(pts) - 1} edges of dayWalks[{wi_g}] ({wk.get('t')})",
+                )
+            for li_g, (lf, pts) in enumerate(d_lifts):
+                v.check(
+                    len(cov_l[li_g]) == len(pts) - 1,
+                    f"D[TL][{trip_id}]: timeline[{d!r}] covers {len(cov_l[li_g])}/{len(pts) - 1} edges of dayLifts[{li_g}] ({lf.get('n')})",
+                )
+
+    # --- D6b. ELEV Sync & Segmented Elevation Profile Validation ---
+    for d in dayplan:
+        v.check(d in elev, f"D[Elev][{trip_id}]: elev missing day {d!r}")
+    if not is_single:
+        for bi_leg in range(1, len(bases)):
+            lk = f"L{bi_leg}"
+            v.check(lk in elev, f"D[Elev][{trip_id}]: elev missing leg {lk!r}")
+
     for ek, ev in elev.items():
-        v.check(
-            isinstance(ev.get("h"), list) and len(ev["h"]) >= 2,
-            f"D[{trip_id}]: elev[{ek!r}] missing/short height profile h",
+        h_arr = ev.get("h")
+        ok_h = (
+            isinstance(h_arr, list)
+            and len(h_arr) >= 2
+            and all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in h_arr)
         )
+        v.check(ok_h, f"D[{trip_id}]: elev[{ek!r}] missing/invalid height profile h")
         ref_day: str | None = None
+        exp_ti_len: int | None = None
         if ek in dayr:
             ref_day = ek
+            if isinstance(timeline, dict) and isinstance(timeline.get(ek), list):
+                exp_ti_len = len(timeline[ek])
         else:
             lm = re.fullmatch(r"L(\d+)", ek)
             if lm and 0 < int(lm.group(1)) < len(bases):
-                ref_day = bases[int(lm.group(1))]["days"][0]["d"]
+                leg_i = int(lm.group(1))
+                ref_day = bases[leg_i]["days"][0]["d"]
+                exp_ti_len = len(routes_arr[leg_i].get("s", []))
         if ref_day is not None:
             dk = dayr[ref_day].get("km")
             ek_km = ev.get("km")
             v.check(
-                isinstance(ek_km, (int, float)),
+                isinstance(ek_km, (int, float)) and not isinstance(ek_km, bool),
                 f"D[{trip_id}]: elev[{ek!r}] missing numeric km field (expected ~{dk})",
             )
             if isinstance(ek_km, (int, float)) and isinstance(dk, (int, float)) and dk > 0:
@@ -2161,6 +2334,107 @@ def validate_trip_bundle(v: Validator, trip: dict[str, Any], data_dir: Path) -> 
                     abs(ek_km - dk) <= tol,
                     f"D[{trip_id}]: elev[{ek!r}].km ({ek_km}) disagrees with dayr[{ref_day}].km ({dk}, tol {tol:.1f})",
                 )
+        if ok_h:
+            mx = ev.get("mx")
+            max_h = max(h_arr)
+            v.check(
+                isinstance(mx, list)
+                and len(mx) == 2
+                and isinstance(mx[0], int)
+                and not isinstance(mx[0], bool)
+                and 0 <= mx[0] < len(h_arr)
+                and h_arr[mx[0]] == mx[1] == max_h,
+                f"D[Elev][{trip_id}]: elev[{ek!r}].mx {mx!r} inconsistent with max(h)={max_h}",
+            )
+        segs = ev.get("segs")
+        if v.check(isinstance(segs, list) and len(segs) > 0, f"D[Elev][{trip_id}]: elev[{ek!r}] missing/empty segs[]"):
+            prev_ti_end = -1
+            prev_seg_end_h: int | None = None
+            sum_seg_up = 0
+            for si, sg in enumerate(segs):
+                if not v.check(isinstance(sg, dict), f"D[Elev][{trip_id}]: elev[{ek!r}].segs[{si}] must be object"):
+                    continue
+                v.check(
+                    isinstance(sg.get("n"), str) and bool(sg["n"].strip()),
+                    f"D[Elev][{trip_id}]: elev[{ek!r}].segs[{si}] missing/empty label n",
+                )
+                v.check(
+                    sg.get("m") in VALID_ELEV_MODE,
+                    f"D[Elev][{trip_id}]: elev[{ek!r}].segs[{si}] invalid mode {sg.get('m')!r}",
+                )
+                v.check(
+                    sg.get("cc") in VALID_CC,
+                    f"D[Elev][{trip_id}]: elev[{ek!r}].segs[{si}] invalid cc {sg.get('cc')!r}",
+                )
+                skm = sg.get("km")
+                v.check(
+                    isinstance(skm, (int, float)) and not isinstance(skm, bool) and skm >= 0,
+                    f"D[Elev][{trip_id}]: elev[{ek!r}].segs[{si}] invalid km {skm!r}",
+                )
+                sup = sg.get("up")
+                sdn = sg.get("dn")
+                ok_ud = (
+                    isinstance(sup, int)
+                    and not isinstance(sup, bool)
+                    and sup >= 0
+                    and isinstance(sdn, int)
+                    and not isinstance(sdn, bool)
+                    and sdn >= 0
+                )
+                v.check(ok_ud, f"D[Elev][{trip_id}]: elev[{ek!r}].segs[{si}] invalid up/dn ({sup!r}/{sdn!r})")
+                if ok_ud:
+                    sum_seg_up += sup
+
+                sh = sg.get("h")
+                ok_sh = (
+                    isinstance(sh, list)
+                    and len(sh) >= 2
+                    and all(isinstance(x, int) and not isinstance(x, bool) and -50 <= x <= 4500 for x in sh)
+                )
+                v.check(ok_sh, f"D[Elev][{trip_id}]: elev[{ek!r}].segs[{si}] h must be >=2 ints in [-50, 4500]")
+                if ok_sh:
+                    if prev_seg_end_h is not None:
+                        seam_diff = abs(prev_seg_end_h - sh[0])
+                        v.check(
+                            seam_diff <= 10,
+                            f"D[Elev][{trip_id}]: elev[{ek!r}] seam gap seg[{si - 1}]->seg[{si}] is {seam_diff} m (limit <= 10 m)",
+                        )
+                    prev_seg_end_h = sh[-1]
+                    if ok_ud:
+                        calc_up = sum(max(0, sh[j] - sh[j - 1]) for j in range(1, len(sh)))
+                        calc_dn = sum(max(0, sh[j - 1] - sh[j]) for j in range(1, len(sh)))
+                        v.check(
+                            abs(sup - calc_up) <= 5 and abs(sdn - calc_dn) <= 5,
+                            f"D[Elev][{trip_id}]: elev[{ek!r}].segs[{si}] up/dn ({sup}/{sdn}) != h deltas ({calc_up}/{calc_dn})",
+                        )
+
+                ti = sg.get("ti")
+                ok_ti = (
+                    isinstance(ti, list)
+                    and len(ti) == 2
+                    and isinstance(ti[0], int)
+                    and not isinstance(ti[0], bool)
+                    and isinstance(ti[1], int)
+                    and not isinstance(ti[1], bool)
+                    and 0 <= ti[0] <= ti[1]
+                )
+                if v.check(ok_ti, f"D[Elev][{trip_id}]: elev[{ek!r}].segs[{si}] invalid ti {ti!r}"):
+                    v.check(
+                        ti[0] == prev_ti_end + 1,
+                        f"D[Elev][{trip_id}]: elev[{ek!r}].segs[{si}] ti={ti} not contiguous after {prev_ti_end}",
+                    )
+                    prev_ti_end = ti[1]
+
+            if exp_ti_len is not None and exp_ti_len > 0:
+                v.check(
+                    prev_ti_end == exp_ti_len - 1,
+                    f"D[Elev][{trip_id}]: elev[{ek!r}].segs ti ends at {prev_ti_end}, expected {exp_ti_len - 1}",
+                )
+            ev_up = ev.get("up")
+            v.check(
+                isinstance(ev_up, int) and not isinstance(ev_up, bool) and ev_up == sum_seg_up,
+                f"D[Elev][{trip_id}]: elev[{ek!r}].up ({ev_up!r}) != sum(seg.up) ({sum_seg_up})",
+            )
 
     if is_eurotour:
         # --- D7. 24.01 (shifted 23.01) Explicit Regression Guard ---
@@ -2649,8 +2923,49 @@ def validate_section_e(v: Validator) -> None:
             pp_body is not None and not re.search(r"\bpop\.style\.(?:left|top)\s*=", pp_body),
             "E[Perf]: js/map.js placePop() must not mutate pop.style.left/top (use translate3d; see AGENTS.md)",
         )
+        v.check(
+            not re.search(r"\bL\.svg\s*\(", map_clean),
+            "E[Perf]: js/map.js must not instantiate L.svg() routes (use S.rdStatic L.Canvas; see AGENTS.md)",
+        )
+        v.check(
+            bool(re.search(r"\bexport\s+function\s+highlightTimelineRange\b", map_clean)),
+            "E[Perf]: js/map.js must export highlightTimelineRange() on S.rdStatic Canvas",
+        )
+        v.check(
+            "_segMeta" in map_clean and "_segForceShow" in map_clean,
+            "E[Perf]: js/map.js must attach _segMeta and _segForceShow on route pills for zoom-proportional culling",
+        )
 
-    # 2. js/declutter.js GPU translate & cancellation guards
+    # 1b. js/route-anim.js & js/elev-chart.js Canvas animation & elevation guards
+    ra_path = ROOT / "js" / "route-anim.js"
+    if v.check(ra_path.is_file(), "E: Missing js/route-anim.js"):
+        ra_clean = strip_js_comments(ra_path.read_text(encoding="utf-8"))
+        for sym in ("animateRoutePlan", "cancelRouteAnim", "finishRouteAnim", "onRouteAnimProgress", "getRouteAnimState"):
+            v.check(
+                bool(re.search(rf"\bexport\s+function\s+{sym}\b", ra_clean)),
+                f"E[Perf]: js/route-anim.js must export {sym}()",
+            )
+        v.check(
+            "overlayPane" in ra_clean and "requestAnimationFrame" in ra_clean,
+            "E[Perf]: js/route-anim.js must animate on an ephemeral Canvas in overlayPane via requestAnimationFrame",
+        )
+
+    ec_path = ROOT / "js" / "elev-chart.js"
+    if v.check(ec_path.is_file(), "E: Missing js/elev-chart.js"):
+        ec_clean = strip_js_comments(ec_path.read_text(encoding="utf-8"))
+        for sym in ("elevMarkup", "mountElevCharts", "cleanupElevCharts", "syncElevActiveView"):
+            v.check(
+                bool(re.search(rf"\bexport\s+function\s+{sym}\b", ec_clean)),
+                f"E[Perf]: js/elev-chart.js must export {sym}()",
+            )
+        st_m = re.search(r"\bsetTip\s*\([^)]*\)\s*\{", ec_clean)
+        st_body = extract_braced_block(ec_clean, st_m.end() - 1) if st_m else None
+        v.check(
+            st_body is not None and not re.search(r"\boffset(?:Width|Height)\b", st_body),
+            "E[Perf]: js/elev-chart.js setTip() must not trigger per-frame forced layout reflow via offsetWidth/offsetHeight",
+        )
+
+    # 2. js/declutter.js GPU translate, zoom-proportional pill culling & cancellation guards
     dc_path = ROOT / "js" / "declutter.js"
     if v.check(dc_path.is_file(), "E: Missing js/declutter.js"):
         dc_clean = strip_js_comments(dc_path.read_text(encoding="utf-8"))
@@ -2665,6 +2980,10 @@ def validate_section_e(v: Validator) -> None:
         v.check(
             bool(re.search(r"\bexport\s+function\s+cancelDeclutter\b", dc_clean)),
             "E[Perf]: js/declutter.js must export cancelDeclutter() (see AGENTS.md)",
+        )
+        v.check(
+            "passesZoomSpan" in dc_clean and "_segMeta" in dc_clean and "_segForceShow" in dc_clean,
+            "E[Perf]: js/declutter.js must implement zoom-proportional route pill culling (_segMeta / _segForceShow / passesZoomSpan)",
         )
 
     # 3. css/layout.css & css/tokens.css backdrop-filter guards
@@ -2736,11 +3055,22 @@ def validate_section_e(v: Validator) -> None:
         comp_card2_blur = [
             sel
             for sel, body in comp_rules
-            if re.search(r"(?:^|[\s,+>~])\.card2\b", sel) and has_active_backdrop_filter(body)
+            if re.search(r"(?:^|[\s,+>~])\.(?:card2|elv(?:-[\w-]+)?)\b", sel) and has_active_backdrop_filter(body)
         ]
         v.check(
             not comp_card2_blur,
-            f"E[Perf]: css/components.css must not apply live backdrop-filter to .card2 (found in {comp_card2_blur}; see AGENTS.md)",
+            f"E[Perf]: css/components.css must not apply live backdrop-filter to .card2/.elv (found in {comp_card2_blur}; see AGENTS.md)",
+        )
+
+        comp_elv_trans_all = [
+            sel
+            for sel, body in comp_rules
+            if re.search(r"(?:^|[\s,+>~])\.elv(?:-[\w-]+)?\b", sel)
+            and re.search(r"(?:^|[;\s])transition\s*:[^;]*\ball\b", body, re.I)
+        ]
+        v.check(
+            not comp_elv_trans_all,
+            f"E[Perf]: css/components.css must not use 'transition: all' on .elv* elements (found in {comp_elv_trans_all}; see AGENTS.md)",
         )
 
         comp_peek_blur = [
@@ -2861,6 +3191,286 @@ def validate_section_e(v: Validator) -> None:
             ovc_body is not None and bool(re.search(r"\belse\s+if\s*\(\s*crossed\s*\)", ovc_body)),
             "E[Perf]: js/main.js onViewportChange() must only re-focus map when crossing the 760px breakpoint (see AGENTS.md)",
         )
+
+    # 7. v25 Material 3, in-place reveal, schedule sync, EuroTour dropdown, M3 overview/base & MENU/SITE guards
+    sw_path = ROOT / "sw.js"
+    if sw_path.is_file():
+        sw_txt = sw_path.read_text(encoding="utf-8")
+        sw_v_m = re.search(r"""const\s+V\s*=\s*['"]eurotour-shell-v(\d+)['"]""", sw_txt)
+        v.check(
+            bool(sw_v_m and int(sw_v_m.group(1)) >= 28),
+            f"E[v28]: sw.js cache version must be eurotour-shell-v28+ (got {sw_v_m.group(0) if sw_v_m else None!r})",
+        )
+        v.check(
+            "self.skipWaiting()" in sw_txt and "self.clients.claim()" in sw_txt,
+            "E[v25]: sw.js must call self.skipWaiting() and self.clients.claim() for immediate update activation",
+        )
+
+    idx_path = ROOT / "index.html"
+    if idx_path.is_file():
+        idx_txt = idx_path.read_text(encoding="utf-8")
+        v.check(
+            'id="tripBtn"' in idx_txt and 'id="tripMenu"' in idx_txt,
+            "E[v25]: index.html must define #tripBtn and #tripMenu dropdown switcher",
+        )
+        for dead_id in ("tripPrev", "tripNext", "tripDots"):
+            v.check(
+                dead_id not in idx_txt,
+                f"E[v25]: index.html must not contain removed #{dead_id}",
+            )
+        v.check(
+            "EuroTour" in idx_txt,
+            "E[v25]: index.html must use 'EuroTour' display branding",
+        )
+
+    ra_path = ROOT / "js" / "route-anim.js"
+    if ra_path.is_file():
+        ra_clean = strip_js_comments(ra_path.read_text(encoding="utf-8"))
+        for sym in ("drawModeBadge", "renderRouteScrub", "clearRouteScrubCanvas"):
+            v.check(
+                bool(re.search(rf"\bexport\s+function\s+{sym}\b", ra_clean)),
+                f"E[v25]: js/route-anim.js must export {sym}()",
+            )
+
+    map_path = ROOT / "js" / "map.js"
+    if map_path.is_file():
+        map_raw = map_path.read_text(encoding="utf-8")
+        map_clean = strip_js_comments(map_raw)
+        for sym in (
+            "setRouteScrub",
+            "clearRouteScrub",
+            "focusTimelineRange",
+            "restoreViewBounds",
+            "highlightScheduleTargets",
+            "clearScheduleHighlight",
+        ):
+            v.check(
+                bool(re.search(rf"\bexport\s+function\s+{sym}\b", map_clean)),
+                f"E[v25]: js/map.js must export {sym}()",
+            )
+        v.check(
+            "eurotour:elev-zoom" in map_clean,
+            "E[v25]: js/map.js must dispatch 'eurotour:elev-zoom' on route pill click",
+        )
+        v.check(
+            "function parkDirHref" in map_clean and "travelmode=driving" in map_clean,
+            "E[v25]: js/map.js must build Google Maps driving directions via parkDirHref()",
+        )
+        v.check(
+            "function stripPopFreeBadge" in map_clean,
+            "E[v25]: js/map.js must omit 'Бесплатно' badges in #pop via stripPopFreeBadge()",
+        )
+        v.check(
+            "function setupProgressiveReveal" in map_clean and "mk-wait" in map_clean and "mk-pop" in map_clean,
+            "E[v25]: js/map.js must implement progressive marker reveal with .mk-wait / .mk-pop",
+        )
+        v.check(
+            all(tok in map_clean for tok in ("pop-in", "pop-rows", "pop-acts", "pop-btn-p")),
+            "E[v25]: js/map.js #pop builders must emit the redesigned .pop-in / .pop-rows / .pop-acts DOM",
+        )
+        v.check(
+            len(re.findall(r"Render clickable route pills for active Leg view", map_raw)) <= 1,
+            "E[v25]: js/map.js must not duplicate the active Leg route pill block outside Leg render()",
+        )
+
+    elev_path = ROOT / "js" / "elev-chart.js"
+    if elev_path.is_file():
+        elev_clean = strip_js_comments(elev_path.read_text(encoding="utf-8"))
+        for token in (
+            "drawModeBadge",
+            "eurotour:elev-zoom",
+            "setRouteScrub",
+            "clearRouteScrub",
+            "focusTimelineRange",
+            "restoreViewBounds",
+        ):
+            v.check(
+                token in elev_clean,
+                f"E[v25]: js/elev-chart.js must wire {token!r}",
+            )
+        v.check(
+            "baseY + 0.5" not in elev_clean,
+            "E[v25]: js/elev-chart.js must not draw a bottom horizontal baseline rule along baseY + 0.5",
+        )
+        v.check(
+            not re.search(r"\boffset(?:Width|Height)\b", elev_clean),
+            "E[v25]: js/elev-chart.js must not trigger layout reflow via offsetWidth/offsetHeight",
+        )
+
+    if cards_path.is_file():
+        v.check(
+            all(tok in cards_clean for tok in ("ov-card", "ov-ctry", "ov-cseg", "ov-io", "base-card")),
+            "E[v25]: js/ui-cards.js must render M3 overview (.ov-card/.ov-ctry/.ov-io) and .base-card structure",
+        )
+
+    sheet_path = ROOT / "js" / "ui-sheet.js"
+    if v.check(sheet_path.is_file(), "E: Missing js/ui-sheet.js"):
+        sheet_clean = strip_js_comments(sheet_path.read_text(encoding="utf-8"))
+        v.check(
+            "function parkDirUrl" in sheet_clean
+            and "https://www.google.com/maps/dir/?api=1&destination=" in sheet_clean
+            and "travelmode=driving" in sheet_clean,
+            "E[v25]: js/ui-sheet.js must build Google Maps driving directions via parkDirUrl()",
+        )
+        v.check(
+            "vpParkUrl" not in sheet_clean,
+            "E[v25]: js/ui-sheet.js must not use legacy vpParkUrl() search links for parking",
+        )
+        v.check(
+            "pl-tkt free" not in sheet_clean and "meta-site-gap" not in sheet_clean and "vp-det" in sheet_clean,
+            "E[v25]: js/ui-sheet.js must omit 'pl-tkt free' and obsolete .meta-site-gap while keeping .vp-det",
+        )
+        v.check(
+            bool(re.search(r'\$\{siteLnk\}<a class="mlk meta-gm"', sheet_clean)),
+            "E[v25]: js/ui-sheet.js must place Google Maps (.meta-gm) rightmost after siteLnk",
+        )
+        v.check(
+            '<div class="curb">' not in sheet_clean,
+            "E[v25]: js/ui-sheet.js sDay() must move D.BORDER out of .sdh .curb header into 'С утра'",
+        )
+        v.check(
+            "Фототочки по дороге (" not in sheet_clean and "5–15 мин (" not in sheet_clean and "по возможности (" not in sheet_clean,
+            "E[v25]: js/ui-sheet.js vpSection() headings must omit parenthetical item counts",
+        )
+        v.check(
+            "highlightScheduleTargets" in sheet_clean and "clearScheduleHighlight" in sheet_clean,
+            "E[v25]: js/ui-sheet.js must wire highlightScheduleTargets() and clearScheduleHighlight()",
+        )
+        v.check(
+            all(tok in sheet_clean for tok in ("sr-t", "sr-h", "sr-sub", "sr-meta", '<div class="stl">')),
+            "E[v28]: js/ui-sheet.js must render the 2-level vertical timeline (.stl, .sr-t, .sr-h, .sr-sub, .sr-meta)",
+        )
+
+    if layout_path.is_file() and tokens_path.is_file():
+        v.check(
+            any(
+                "#top" in sel and "var(--lg-card)" in body
+                for sel, body in layout_rules
+            ),
+            "E[v25]: css/layout.css #top must share var(--lg-card) surface parity with .card2",
+        )
+        for css_name, css_txt in (
+            ("css/tokens.css", tokens_clean),
+            ("css/layout.css", layout_clean),
+            ("css/components.css", comp_clean if comp_path.is_file() else ""),
+        ):
+            v.check(
+                "--lg-hi" not in css_txt,
+                f"E[v25]: {css_name} must not use glossy Liquid Glass --lg-hi gradient",
+            )
+
+    if comp_path.is_file():
+        elv_bodies = [body for sel, body in comp_rules if re.fullmatch(r"\.elv", sel.strip())]
+        v.check(
+            any(
+                re.search(r"background\s*:\s*var\(--lg-chip\)", b, re.I)
+                and re.search(r"box-shadow\s*:\s*none\b", b, re.I)
+                for b in elv_bodies
+            ),
+            "E[v25]: css/components.css .elv must use flat tonal var(--lg-chip) fill matching info tiles (box-shadow: none)",
+        )
+        v.check(
+            "meta-site-gap" not in comp_clean and ".vp-det" in comp_clean,
+            "E[v25]: css/components.css must remove obsolete .meta-site-gap and keep .vp-det",
+        )
+        v.check(
+            all(tok in comp_clean for tok in (".pop-in", ".pop-rows", ".pop-acts", ".pop-btn-p", ".ov-ctry", ".trip-menu", ".stl", ".sr-h", ".sr-sub")),
+            "E[v28]: css/components.css must style redesigned #pop, .ov-ctry, .trip-menu, and .stl/.sr-h/.sr-sub timeline",
+        )
+
+    if map_css_path.is_file():
+        v.check(
+            any(
+                ".leaflet-tooltip.lb.lleg" in sel and re.search(r"pointer-events\s*:\s*auto\b", body, re.I)
+                for sel, body in map_css_rules
+            ),
+            "E[v25]: css/map.css must enable pointer-events: auto on clickable route pills",
+        )
+        v.check(
+            ".mk-wait" in map_css_clean
+            and "@keyframes mkfade" in map_css_clean
+            and "@keyframes mkpop-in" in map_css_clean
+            and ".mk-sch-hi" in map_css_clean,
+            "E[v25]: css/map.css must define in-place .mk-wait/@keyframes mkfade/@keyframes mkpop-in and .mk-sch-hi",
+        )
+        # Ensure outer .leaflet-marker-icon.mk-pop / .mk-sch-hi NEVER sets scale/transform (would scale Leaflet translate3d!)
+        outer_scale_bad = [
+            sel
+            for sel, body in map_css_rules
+            if re.search(r"\.leaflet-(?:marker-icon|tooltip)\b[^\n,>]*\.(?:mk-pop|mk-sch-hi)\s*(?:$|,)", sel)
+            and ">" not in sel
+            and re.search(r"(?<![\w-])(?:scale|transform)\s*:", body, re.I)
+        ]
+        v.check(
+            not outer_scale_bad,
+            f"E[v25]: css/map.css must NEVER animate scale/transform on outer .leaflet-marker-icon/.leaflet-tooltip ({outer_scale_bad})",
+        )
+        v.check(
+            any(
+                ".mpill" in blk
+                and ".mk-pop" in blk
+                and ".mk-sch-hi" in blk
+                and re.search(r"transition\s*:\s*none\b", blk, re.I)
+                and re.search(r"animation\s*:\s*none\b", blk, re.I)
+                for blk in rm_blocks
+            ),
+            "E[v25]: css/map.css must disable .mpill, .mk-pop, and .mk-sch-hi motion under prefers-reduced-motion: reduce",
+        )
+
+    # Data copy & URL hygiene guards: EuroTour branding, <=24-char day titles, zero EEA, zero MENU==SITE, zero /2 prices
+    trips_p = ROOT / "data" / "trips.json"
+    if trips_p.is_file():
+        trips_obj = json.loads(trips_p.read_text(encoding="utf-8"))
+        eu_trips = [t for t in trips_obj.get("trips", []) if t.get("id") == "eurotour"]
+        v.check(
+            bool(eu_trips)
+            and eu_trips[0].get("titleMin") == "EuroTour"
+            and eu_trips[0].get("overview", {}).get("title") == "EuroTour",
+            "E[v25]: data/trips.json eurotour titleMin & overview.title must be 'EuroTour'",
+        )
+
+    for trip_dir, label in ((ROOT / "data", "eurotour"), (ROOT / "data" / "istanbul", "istanbul")):
+        itin_p = trip_dir / "itinerary.json"
+        if itin_p.is_file():
+            itin_txt = itin_p.read_text(encoding="utf-8")
+            itin = json.loads(itin_txt)
+            for b in itin.get("B", []):
+                for dy in b.get("days", []):
+                    t = str(dy.get("t", ""))
+                    v.check(
+                        len(t) <= 24,
+                        f"E[v25][{label}]: day {dy.get('d')} title too long ({len(t)} > 24 chars): {t!r}",
+                    )
+            v.check(
+                not re.search(r"(?:€|CHF|₺)\s*\d[\d.,–-]*\s*/\s*2(?:\b|$)", itin_txt),
+                f"E[v25][{label}]: itinerary.json must use 'на двоих' instead of '/2' in prices",
+            )
+        px_p = trip_dir / "places-extra.json"
+        if px_p.is_file():
+            px_txt = px_p.read_text(encoding="utf-8")
+            px_obj = json.loads(px_txt)
+            v.check(
+                not re.search(r"\bEEA\b", px_txt),
+                f"E[v25][{label}]: places-extra.json must not contain cryptic 'EEA' abbreviation",
+            )
+            menu_d = px_obj.get("MENU", {})
+            site_d = px_obj.get("SITE", {})
+            dup_menu = [
+                k for k, u in menu_d.items()
+                if site_d.get(k, "").rstrip("/").lower() == str(u).rstrip("/").lower()
+            ]
+            v.check(
+                not dup_menu,
+                f"E[v25][{label}]: places-extra.json MENU must not duplicate SITE homepages ({dup_menu[:5]})",
+            )
+            price_slash2 = [
+                k for k, val in px_obj.get("PRICE", {}).items()
+                if re.search(r"(?:€|CHF|₺|\d)\s*/\s*2(?:\b|$)", str(val))
+            ]
+            v.check(
+                not price_slash2,
+                f"E[v25][{label}]: places-extra.json PRICE must use 'на двоих' instead of '/ 2' ({price_slash2[:5]})",
+            )
 
 
 def main() -> int:

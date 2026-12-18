@@ -384,18 +384,21 @@ html[data-theme=dark] .leaflet-tooltip.lb {
   font-size: 14px;
 }
 .leaflet-tooltip.lb.sel {
-  background: rgba(255, 255, 255, .95);
+  background: rgba(252, 250, 249, .96);
   padding: 4px 8px;
   border-radius: 8px;
+  border: 1px solid rgba(46, 32, 26, .08);
   text-shadow: none;
   -webkit-text-stroke: 0;
   font-weight: 700;
   font-size: 12px;
-  box-shadow: 0 2px 10px rgba(46, 32, 26, .18);
+  box-shadow: 0 2px 6px rgba(30, 20, 15, .14);
   z-index: 10;
 }
 html[data-theme=dark] .leaflet-tooltip.lb.sel {
-  background: rgba(40, 35, 33, .94);
+  background: rgba(34, 30, 28, .96);
+  border-color: rgba(255, 255, 255, .1);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .42);
   text-shadow: none;
   -webkit-text-stroke: 0;
 }
@@ -431,6 +434,8 @@ html[data-theme=dark] .leaflet-tooltip.lb.mid-lb {
   box-shadow: none;
   text-shadow: none;
   -webkit-text-stroke: 0;
+  pointer-events: auto;
+  cursor: pointer;
 }
 .leaflet-tooltip.lb.lwk,
 .leaflet-tooltip.lb.lxfer,
@@ -453,11 +458,18 @@ html[data-theme=dark] .leaflet-tooltip.lb.mid-lb {
   font: 700 11px/1.1 var(--font-body);
   white-space: nowrap;
   color: var(--cc);
-  background: rgba(255, 255, 255, .92);
-  border: 1px solid color-mix(in srgb, var(--cc) 32%, transparent);
+  background: rgba(252, 250, 249, .94);
+  border: 1px solid color-mix(in srgb, var(--cc) 28%, transparent);
   border-radius: 999px;
   padding: 3px 8px;
-  box-shadow: 0 2px 8px rgba(30, 20, 15, .14);
+  box-shadow: 0 1px 4px rgba(30, 20, 15, .14);
+  transition: transform .14s cubic-bezier(.2, 0, 0, 1);
+}
+.leaflet-tooltip.lb.lleg:hover .mpill,
+.leaflet-tooltip.lb.lwk:hover .mpill,
+.leaflet-tooltip.lb.lxfer:hover .mpill,
+.leaflet-tooltip.lb.llift:hover .mpill {
+  transform: scale(1.06);
 }
 .mpill.wk {
   font-weight: 600;
@@ -490,9 +502,9 @@ html[data-theme=dark] .mpill.lf-boat {
   stroke-width: 2.3;
 }
 html[data-theme=dark] .mpill {
-  background: rgba(24, 21, 19, .90);
-  border-color: color-mix(in srgb, var(--cc) 45%, transparent);
-  box-shadow: 0 2px 10px rgba(0, 0, 0, .48);
+  background: rgba(28, 25, 24, .92);
+  border-color: color-mix(in srgb, var(--cc) 40%, transparent);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, .42);
 }
 
 /* GPS live user location marker (.me) */
@@ -537,6 +549,94 @@ html[data-theme=dark] .mpill {
   0% { transform: scale(.5); opacity: .35; }
   100% { transform: scale(1.6); opacity: 0; }
 }
+
+/* Progressive route-synchronized marker & pill reveal (GPU-only in-place opacity + inner child scale) */
+/* NEVER animate scale/transform on outer .leaflet-marker-icon or .leaflet-tooltip (scales Leaflet translate3d!) */
+.mk-wait {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+@keyframes mkfade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes mkpop-in {
+  0% { scale: .62; }
+  72% { scale: 1.1; }
+  100% { scale: 1; }
+}
+@keyframes pillpop-in {
+  from { scale: .86; }
+  to { scale: 1; }
+}
+.leaflet-marker-icon.mk-pop,
+.leaflet-tooltip.lb.mk-pop {
+  animation: mkfade .2s cubic-bezier(.22, 1, .36, 1);
+}
+.leaflet-marker-icon.mk-pop > * {
+  transform-origin: center center;
+  animation: mkpop-in .22s cubic-bezier(.22, 1, .36, 1);
+}
+.leaflet-tooltip.lb.mk-pop > .mpill {
+  transform-origin: center center;
+  animation: pillpop-in .2s cubic-bezier(.22, 1, .36, 1);
+}
+
+/* Interactive schedule scroll-sync marker emphasis (in-place inner scale only, zero map drift) */
+.leaflet-marker-icon.mk-sch-dim {
+  opacity: .42;
+  transition: opacity .18s ease;
+}
+.leaflet-tooltip.lb.mk-sch-dim {
+  opacity: .34;
+  transition: opacity .18s ease;
+}
+.leaflet-marker-icon.mk-sch-hi {
+  opacity: 1;
+  transition: opacity .18s ease;
+}
+.leaflet-marker-icon.mk-sch-hi > * {
+  transform-origin: center center;
+  scale: 1.28;
+  transition: scale .2s cubic-bezier(.22, 1, .36, 1);
+}
+.leaflet-marker-icon.mk-sch-hi > .dn,
+.leaflet-marker-icon.mk-sch-hi > .sm,
+.leaflet-marker-icon.mk-sch-hi > .xf,
+.leaflet-marker-icon.mk-sch-hi > .vp,
+.leaflet-marker-icon.mk-sch-hi > .bm,
+.leaflet-marker-icon.mk-sch-hi > .pk {
+  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--cc, var(--route)) 65%, transparent));
+}
+@keyframes schpulse {
+  0%, 100% { scale: 1.26; }
+  50% { scale: 1.36; }
+}
+.leaflet-marker-icon.mk-sch-hi > .dn,
+.leaflet-marker-icon.mk-sch-hi > .sm,
+.leaflet-marker-icon.mk-sch-hi > .xf,
+.leaflet-marker-icon.mk-sch-hi > .vp,
+.leaflet-marker-icon.mk-sch-hi > .bm {
+  animation: schpulse 1.8s ease-in-out infinite;
+}
+.leaflet-tooltip.lb.mk-sch-hi {
+  opacity: 1 !important;
+  visibility: visible !important;
+  font-weight: 700;
+  z-index: 900 !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .me b { animation: none; }
+  .mpill { transition: none; }
+  .leaflet-marker-icon.mk-pop,
+  .leaflet-tooltip.lb.mk-pop,
+  .leaflet-marker-icon.mk-pop > *,
+  .leaflet-tooltip.lb.mk-pop > .mpill,
+  .leaflet-marker-icon.mk-sch-hi > *,
+  .leaflet-marker-icon.mk-sch-dim,
+  .leaflet-tooltip.lb.mk-sch-dim {
+    animation: none;
+    transition: none;
+  }
 }

@@ -33,7 +33,7 @@ import {
 import { fmtD, WIc, paintWx } from './weather.js';
 import { layout, fly, render, renderDay, renderEndLeg, hidePop } from './map.js';
 import { openSheet, openGuide, closeSheet, nowLine, wSwipe } from './ui-sheet.js';
-import { updOff, offToggle } from './offline.js';
+import { elevMarkup, mountElevCharts, cleanupElevCharts, syncElevActiveView } from './elev-chart.js';
 
 const dur = r => {
   const m = Math.max(15, Math.round((r.min || (r.km * 60) / 45) / 15) * 15);
@@ -155,37 +155,7 @@ export function initStrip() {
 }
 
 export function elvHtml(k, walk) {
-  const E = D.ELEV && D.ELEV[k];
-  const lg = k[0] === 'L';
-  const W = 300;
-  const Hh = 40;
-  const fl = walk ? 'Пешком по городу' : lg ? 'Равнинный перегон' : 'Равнинный день';
-  const wrap = (d, lab, cap) =>
-    `<div class="elv"><div class="elc"><svg viewBox="0 0 ${W} ${Hh}" preserveAspectRatio="none" aria-hidden="true"><path d="${d}L${W} ${Hh}L0 ${Hh}Z" style="fill:var(--elv-f)"></path><path d="${d}" style="fill:none;stroke:var(--color-accent-500);stroke-width:1.6;stroke-linejoin:round" vector-effect="non-scaling-stroke"></path></svg>${lab}</div><div class="et">${cap}</div></div>`;
-  if (!E) return wrap(`M0 ${Hh * 0.7}L${W} ${Hh * 0.7}`, '', `<span>${fl}</span>`);
-  const h = E.h;
-  const n = h.length;
-  const mx = Math.max(...h);
-  const mn = Math.min(...h);
-  const dh = mx - mn;
-  const x = i => ((i / (n - 1)) * W).toFixed(1);
-  let d = '';
-  if (walk || dh < 85) {
-    const av = h.reduce((a, v) => a + v, 0) / n;
-    for (let i = 0; i < n; i++) {
-      d += (i ? 'L' : 'M') + x(i) + ' ' + (Hh * 0.7 - ((h[i] - av) / 600) * Hh).toFixed(1);
-    }
-    return wrap(d, '', `<span>${fl} · перепад ${dh} м</span>`);
-  }
-  const y = v => Hh - 2 - ((v - mn) / (dh || 1)) * (Hh - 6);
-  for (let i = 0; i < n; i++) d += (i ? 'L' : 'M') + x(i) + ' ' + y(h[i]).toFixed(1);
-  const xp = ((E.mx[0] / (n - 1)) * 100).toFixed(1);
-  const yp = ((y(mx) / Hh) * 100).toFixed(1);
-  return wrap(
-    d,
-    `<i style="left:${xp}%;top:${yp}%"></i>`,
-    `<span>мин ${mn} м</span><span>набор ${E.up} м</span><span>макс ${mx} м</span>`
-  );
+  return elevMarkup(k, !!walk);
 }
 
 function dayWxHtml(k, p, b) {
@@ -347,9 +317,12 @@ export function selectDay(k, anim = true, { skipScroll = false } = {}) {
   const cards = $('#cards');
   if (single) {
     [...cards.children].forEach((c, j) => c.classList.toggle('cur', !!S.CARD[j] && S.CARD[j].d === k));
+    syncElevActiveView(k);
   } else {
+    cleanupElevCharts(cards);
     cards.innerHTML = dayCard(k);
     cards.scrollLeft = 0;
+    mountElevCharts(cards);
   }
   renderDay(anim);
   const st = stopsOf(k);
@@ -374,13 +347,14 @@ export function exitDay(i = 0, anim = true) {
   markStrip();
   const cards = $('#cards');
   if (isSingleBase()) {
+    syncElevActiveView(null);
     focus(0, anim, false);
     toCard(0, anim);
     return;
   }
+  cleanupElevCharts(cards);
   cards.innerHTML = S.ch;
   paintWx();
-  updOff();
   toCard(cards.children[CI(i)]);
   focus(i, true, false);
 }
@@ -401,24 +375,28 @@ export function openLeg(i, anim = true, fromDay = true) {
     hidePop();
     closeSheet();
     document.querySelectorAll('.sg').forEach((e, j) => e.classList.toggle('on', j === D.B.length - 1));
+    cleanupElevCharts(cards);
     cards.innerHTML = legCard(i);
     cards.scrollLeft = 0;
+    mountElevCharts(cards);
     renderEndLeg(anim);
     return;
   }
   hidePop();
   closeSheet();
+  cleanupElevCharts(cards);
   cards.innerHTML = legCard(i);
   cards.scrollLeft = 0;
+  mountElevCharts(cards);
   focus(i + 1, anim, true);
 }
 
 export function exitLeg(c) {
   S.LEGM = null;
   const cards = $('#cards');
+  cleanupElevCharts(cards);
   cards.innerHTML = S.ch;
   paintWx();
-  updOff();
   toCard(cards.children[CI(c)]);
   focus(c, true, false);
 }
@@ -437,6 +415,7 @@ export function focus(i, anim = true, leg = false) {
   if (isSingleBase()) {
     S.DAY = null;
     markStrip();
+    syncElevActiveView(null);
   }
   setCtry(i > 0 ? ctB(Math.min(i - 1, Math.max(0, D.B.length - 1))) : (S.TRIP && S.TRIP.cc) || ctB(0) || 'fr');
   hidePop();
@@ -549,6 +528,53 @@ export function stepSeq(d) {
   return S.DAY ? goSeq(seqPos() + d) : false;
 }
 
+function countryWeights(countries) {
+  const weights = {};
+  const sg = D.STRIP_GRAD || {};
+  const sgKeys = Object.keys(sg);
+  if (sgKeys.length) {
+    sgKeys.forEach(dk => {
+      (sg[dk] || []).forEach(([c, f]) => {
+        if (c && Number.isFinite(f)) weights[c] = (weights[c] || 0) + f;
+      });
+    });
+  } else {
+    (D.B || []).forEach((b, i) => {
+      const c = ctB(i);
+      weights[c] = (weights[c] || 0) + (Number(b.ni) || 1);
+    });
+  }
+  return countries.map(c => ({
+    cc: c,
+    w: Math.max(0.85, Number(weights[c]) || 0)
+  }));
+}
+
+function fmtOvIoCell(title, dateStr, subStr) {
+  const dm = String(dateStr || '').match(/(\d{1,2})\.(0[1-9]|1[0-2])/);
+  const niceDate = dm ? `${parseInt(dm[1], 10)} ${monShort(dm[0])}` : String(dateStr || '').trim();
+  const k = niceDate ? `${title} · ${niceDate}` : String(title || '').trim();
+  const parts = String(subStr || '')
+    .split(' · ')
+    .map(x => x.trim())
+    .filter(Boolean);
+  let v = parts[0] || '';
+  let s = parts.slice(1).join(' · ');
+  if (/^[A-Z]{2}\s*\d+/.test(v) && s) {
+    const fl = v;
+    const apTime = s.match(/^([A-Z]{3})\s+(\d\d:\d\d)(?:\s*→\s*([A-Z]{3}))?$/);
+    if (apTime) {
+      v = apTime[3] ? `${apTime[1]} → ${apTime[3]}` : apTime[1] === 'IST' ? 'Стамбул IST' : apTime[1];
+      s = `${fl} · ${apTime[2]}`;
+    }
+  } else {
+    v = v.replace(/\s+T\d\b/, '').trim();
+    const fltM = s.match(/^([A-Z]{2}\s*\d+)\s+(\d\d:\d\d)$/);
+    if (fltM) s = `${fltM[1]} · ${fltM[2]}`;
+  }
+  return { k, v: v || k, s };
+}
+
 export function buildOverviewCards() {
   const single = isSingleBase();
   S.SEQ = D.DKEYS.map(k => ({ d: k }));
@@ -561,9 +587,9 @@ export function buildOverviewCards() {
 
   const trip = S.TRIP || {};
   const ov = trip.overview || {
-    title: 'Eurotour',
+    title: 'EuroTour',
     countries: ['fr', 'de', 'ch', 'li', 'at', 'it', 'hu'],
-    statsSub: '8 баз · авто 11 сут. + 3 поезда',
+    statsSub: '8 баз · авто 11 дней + 3 поезда',
     nights: 19,
     inTitle: 'Прилёт',
     inDate: 'ср 20.01',
@@ -574,25 +600,32 @@ export function buildOverviewCards() {
   };
   const tripCc = trip.cc || ctB(0) || 'fr';
   const countries = Array.isArray(ov.countries) && ov.countries.length ? ov.countries : [tripCc];
-  const clegHtml = countries
-    .map(c => `<span><i style="background:var(--c-${c})"></i>${c.toUpperCase()}</span>`)
-    .join('');
+  const ctryBarHtml =
+    countries.length > 1
+      ? `<div class="ov-ctry" aria-label="Страны маршрута">${countryWeights(countries)
+          .map(
+            ({ cc, w }) =>
+              `<div class="ov-cseg" style="flex:${w.toFixed(2)} 1 0"><span class="ov-cbar" style="background:var(--c-${cc})"></span><span class="ov-clbl">${cc.toUpperCase()}</span></div>`
+          )
+          .join('')}</div>`
+      : '';
   const statsMain = ov.statsMain || `≈${D.TOT_KM_S} км`;
-  const statsIco = single ? 'wlk' : 'car';
+  const ovSubLine = ov.statsSub ? `${statsMain} · ${ov.statsSub}` : statsMain;
   const nightsNum = Number(ov.nights) || 0;
   const b0 = D.B[0];
   const ovBottomBar = single
     ? b0
-      ? `<button class="lgb" data-sh="0" data-t="home">${svgI('bed')}<span>${escH((b0.h && b0.h.n) || shortN(b0.n))}</span><em>Жильё · ${b0.ni} ${nw(b0.ni)}</em>${svgI('cr')}</button>`
+      ? `<button class="lgb ov-go" data-sh="0" data-t="home"><span class="ov-go-m">${svgI('bed')}<span>${escH((b0.h && b0.h.n) || shortN(b0.n))}</span></span><span class="ov-go-r"><em>Жильё · ${b0.ni} ${nw(b0.ni)}</em>${svgI('cr')}</span></button>`
       : ''
     : b0
-      ? `<a class="lgb" href="${goU(b0)}" target="_blank" rel="noopener">${svgI('trn')}<span>Париж (RER B + M11)</span><em>${b0.leg.t} · ${b0.leg.k}</em>${svgI('cr')}</a>`
+      ? `<a class="lgb ov-go" href="${goU(b0)}" target="_blank" rel="noopener"><span class="ov-go-m">${svgI('trn')}<span>Париж (RER B + M11)</span></span><span class="ov-go-r"><em>${escH(b0.leg.t)} · ${escH(b0.leg.k)}</em>${svgI('cr')}</span></a>`
       : '';
 
-  let ch = `<article class="card2 ov" data-ctry="${tripCc}"><div class="chd"><div class="num">${svgI('pln', '')}</div><div><div class="nm">${escH(ov.title)}</div><div class="sub cleg">${clegHtml}</div><div class="wxl">${svgI(statsIco)}<span><b>${escH(statsMain)}</b><small>${escH(ov.statsSub || '')}</small></span></div></div><div class="nts"><strong>${escH(ov.nights)}</strong>${nw(nightsNum)}</div></div>
-<div class="flt"><div><b>${escH(ov.inTitle)} <small>· ${escH(ov.inDate)}</small></b><small>${escH(ov.inSub)}</small></div><div><b>${escH(ov.outTitle)} <small>· ${escH(ov.outDate)}</small></b><small>${escH(ov.outSub)}</small></div></div>
-<div class="acts"><button class="btn btn-primary" data-guide="chk">Чеклист и справочник</button><button class="btn btn-secondary" data-guide="bk">Брони</button></div>
-<button class="offl" id="offb">${svgI('dl')}<span>Сохранить карту для офлайна</span><em></em></button>
+  const inCell = fmtOvIoCell(ov.inTitle, ov.inDate, ov.inSub);
+  const outCell = fmtOvIoCell(ov.outTitle, ov.outDate, ov.outSub);
+  let ch = `<article class="card2 ov ov-card" data-ctry="${tripCc}"><div class="ov-hd"><div><div class="nm">${escH(ov.title)}</div><div class="ov-sub">${escH(ovSubLine)}</div></div><div class="nts"><strong>${escH(ov.nights)}</strong>${nw(nightsNum)}</div></div>${ctryBarHtml}
+<div class="ov-io"><div><span class="ov-io-k">${escH(inCell.k)}</span><b class="ov-io-v">${escH(inCell.v)}</b>${inCell.s ? `<span class="ov-io-s">${escH(inCell.s)}</span>` : ''}</div><div><span class="ov-io-k">${escH(outCell.k)}</span><b class="ov-io-v">${escH(outCell.v)}</b>${outCell.s ? `<span class="ov-io-s">${escH(outCell.s)}</span>` : ''}</div></div>
+<div class="acts ov-acts"><button class="btn btn-primary" data-guide="chk">Чеклист и справочник</button><button class="btn btn-secondary" data-guide="bk">Брони</button></div>
 ${ovBottomBar}</article>`;
 
   if (single) {
@@ -603,16 +636,25 @@ ${ovBottomBar}</article>`;
     D.B.forEach((b, i) => {
       const nx = legB(i + 1);
       const nxIco = nx.leg.bus ? 'bus' : nx.leg.trn ? 'trn' : 'car';
-      ch += `<article class="card2" data-ctry="${ctB(i)}"><div class="chd"><div class="num numc" style="--cc:var(--c-${ctB(i)})">${i + 1}</div><div><div class="nm">${b.n}</div><div class="sub">${b.c} · ${b.dt}</div><div class="wxl">${svgI('thr')}<span id="wx${i}"><b>${b.w}</b><small>${b.wn}</small></span></div></div><div class="nts"><strong>${b.ni}</strong>${nw(b.ni)}</div></div>
-<div class="dts">${b.days.map(d => `<button class="dtc${d.d === TD0 ? ' now' : ''}" data-day="${d.d}" aria-label="${d.d} · ${d.t} — на карте">${d.d.split('.')[0]}<small>${d.wd}</small></button>`).join('')}</div>
-<div class="acts"><button class="btn btn-primary" data-sh="${i}" data-t="pl">Места <span>${new Set(b.all.filter(s => ownB(s, i)).map(s => s[0])).size}</span></button><button class="btn btn-secondary" data-sh="${i}" data-t="days"><i class="ll">Расписание</i><i class="sl">План</i></button><button class="btn btn-secondary btn-icon" data-sh="${i}" data-t="home" aria-label="Жильё">${svgI('bed')}</button></div><button class="lgb" data-lg="${i + 1}">${svgI(nxIco)}<span>${shortN(nx.n)}</span><em>${nx.leg.t} · ${nx.leg.k}</em>${svgI('cr')}</button></article>`;
+      const leg = b.leg || {};
+      const arrIco = leg.k ? (leg.bus ? 'bus' : leg.trn ? 'trn' : 'car') : 'bed';
+      const arrTop = leg.k || `${b.ni} ${nw(b.ni)}`;
+      const arrSub = leg.k ? (leg.f ? `${leg.t} · из ${leg.f}` : leg.t || '') : shortN((b.h && b.h.n) || b.n);
+      const ownCnt = new Set(b.all.filter(s => ownB(s, i)).map(s => s[0])).size;
+      ch += `<article class="card2 base-card" data-ctry="${ctB(i)}"><div class="chd"><div class="num numc" style="--cc:var(--c-${ctB(i)})">${i + 1}</div><div><div class="nm">${escH(b.n)}</div><div class="sub">${escH(b.c)} · ${escH(b.dt)}</div></div><div class="nts"><strong>${b.ni}</strong>${nw(b.ni)}</div></div>
+<div class="row dr2"><div>${svgI(arrIco)}<span><b class="v">${escH(arrTop)}</b><small>${escH(arrSub)}</small></span></div><div>${svgI('thr')}<span id="wx${i}"><b class="v">${escH(b.w)}</b><small>${escH(b.wn)}</small></span></div></div>
+<div class="dts dchips">${b.days.map(d => `<button class="dtc dc${d.d === TD0 ? ' now' : ''}" data-day="${d.d}" aria-label="${escH(d.d)} · ${escH(d.t)} — на карте">${d.d.split('.')[0]}<small>${d.wd}</small></button>`).join('')}</div>
+<div class="acts"><button class="btn btn-primary" data-sh="${i}" data-t="pl">Места <span>${ownCnt}</span></button><button class="btn btn-secondary" data-sh="${i}" data-t="days"><i class="ll">Расписание</i><i class="sl">План</i></button><button class="btn btn-secondary btn-icon" data-sh="${i}" data-t="home" aria-label="Жильё">${svgI('bed')}</button></div>
+<button class="lgb ov-go" data-lg="${i + 1}"><span class="ov-go-m">${svgI(nxIco)}<span>${escH(shortN(nx.n))}</span></span><span class="ov-go-r"><em>${escH(nx.leg.t)} · ${escH(nx.leg.k)}</em>${svgI('cr')}</span></button></article>`;
     });
   }
 
   S.ch = ch;
   const cards = $('#cards');
   if (cards) {
+    cleanupElevCharts();
     cards.innerHTML = ch;
+    mountElevCharts(cards);
     resetCardsScroll();
   }
 }
@@ -642,7 +684,9 @@ export function initCards() {
       return;
     }
     if (S.DAY) {
+      cleanupElevCharts(cards);
       cards.innerHTML = dayCard(S.DAY);
+      mountElevCharts(cards);
       layout();
     }
   };
@@ -687,14 +731,11 @@ export function initCards() {
   );
 
   cards.onclick = e => {
-    if (e.target.closest('#offb')) {
-      offToggle();
-      return;
-    }
+    if (e.target.closest('.elv')) return;
     if (WIDE() && (isSingleBase() || (!S.DAY && !S.LEGM))) {
       const a = e.target.closest('.card2');
       const x = a && S.CARD[[...cards.children].indexOf(a)];
-      if (x && !e.target.closest('[data-go],[data-lg],[data-day],[data-dsh],[data-sh],[data-guide],a')) {
+      if (x && !e.target.closest('[data-go],[data-lg],[data-day],[data-dsh],[data-sh],[data-guide],.elv,a')) {
         if (isSingleBase()) {
           if (x.d) {
             if (S.DAY !== x.d) selectDay(x.d, true);
@@ -761,9 +802,11 @@ export function initCards() {
 
   let x0;
   let y0;
+  let touchInElv = false;
   cards.addEventListener(
     'touchstart',
     e => {
+      touchInElv = !!(e.target && e.target.closest && e.target.closest('.elv'));
       if (_snapRestoreTimer) {
         clearTimeout(_snapRestoreTimer);
         _snapRestoreTimer = null;
@@ -777,7 +820,7 @@ export function initCards() {
   cards.addEventListener(
     'touchend',
     e => {
-      if (!S.DAY || isSingleBase()) return;
+      if (touchInElv || !S.DAY || isSingleBase()) return;
       const dx = e.changedTouches[0].clientX - x0;
       const dy = e.changedTouches[0].clientY - y0;
       if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy) * 1.3) return;

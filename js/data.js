@@ -25,6 +25,7 @@ export const D = {
   LEGL: {},
   XFER: {},
   ELEV: {},
+  TIMELINE: {},
 
   DESC: {},
   PRICE: {},
@@ -198,6 +199,7 @@ function applyCoreEntryToD(entry) {
   D.LEGL = c.LEGL;
   D.XFER = c.XFER;
   D.ELEV = c.ELEV;
+  D.TIMELINE = c.TIMELINE;
   D.routeAll = c.routeAll;
   D.DKEYS = c.DKEYS;
   D.IDX = c.IDX;
@@ -265,6 +267,7 @@ export async function loadTripCore(trip, seq = _tripSeq) {
           const LEGL = rt.legl || {};
           const XFER = rt.xfer || {};
           const ELEV = rt.elev || {};
+          const TIMELINE = rt.timeline && typeof rt.timeline === 'object' ? rt.timeline : {};
 
           B.forEach((b, i) => {
             b.x = [];
@@ -309,6 +312,7 @@ export async function loadTripCore(trip, seq = _tripSeq) {
             LEGL,
             XFER,
             ELEV,
+            TIMELINE,
             routeAll,
             DKEYS,
             IDX,

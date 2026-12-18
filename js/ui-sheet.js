@@ -45,11 +45,10 @@ import {
   parkShortPrice,
   getParkData,
   vpMapUrl,
-  vpParkUrl,
   vpParkObj
 } from './data.js';
 import { dayWx, srcLinks, fmtD } from './weather.js';
-import { showPop, syncVpBtn } from './map.js';
+import { showPop, syncVpBtn, highlightScheduleTargets, clearScheduleHighlight } from './map.js';
 
 const GTABS = ['chk', 'ref', 'bk'];
 const TABS = ['pl', 'days', 'home'];
@@ -58,6 +57,68 @@ let _PIDX = null;
 const _PIDX_BY_BASE = new Map();
 let _sheetSeq = 0;
 let _sheetPopTimer = null;
+let _schRows = [];
+let _schActiveEl = null;
+let _schRaf = 0;
+
+function stopScheduleSync() {
+  if (_schRaf) {
+    cancelAnimationFrame(_schRaf);
+    _schRaf = 0;
+  }
+  if (_schActiveEl) {
+    _schActiveEl.classList.remove('sr-act');
+    _schActiveEl = null;
+  }
+  _schRows = [];
+  clearScheduleHighlight();
+}
+
+function activateScheduleRow(srEl, pan = false) {
+  if (!srEl) return;
+  if (_schActiveEl === srEl && !pan) return;
+  if (_schActiveEl && _schActiveEl !== srEl) _schActiveEl.classList.remove('sr-act');
+  _schActiveEl = srEl;
+  srEl.classList.add('sr-act');
+  const sd = srEl.closest('.sd[data-d]');
+  const dayKey = (sd && sd.dataset.d) || S.SDAY || '';
+  if (!dayKey) return;
+  const rawPlaces = srEl.dataset.sp || '';
+  const places = rawPlaces ? rawPlaces.split('|').filter(Boolean) : [];
+  const legText = srEl.dataset.sl || '';
+  highlightScheduleTargets(dayKey, { places, legText, pan });
+}
+
+function pickScrollScheduleRow(sbd) {
+  if (!sbd || !_schRows.length) return null;
+  if (sbd.scrollTop <= 6) return _schRows[0];
+  if (sbd.scrollTop + sbd.clientHeight >= sbd.scrollHeight - 6) return _schRows[_schRows.length - 1];
+  const rect = sbd.getBoundingClientRect();
+  const focusY = rect.top + rect.height * 0.34;
+  let best = null;
+  let bestDist = Infinity;
+  for (const el of _schRows) {
+    const r = el.getBoundingClientRect();
+    if (r.bottom < rect.top || r.top > rect.bottom) continue;
+    const cy = (r.top + r.bottom) * 0.5;
+    const dist = Math.abs(cy - focusY);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = el;
+    }
+  }
+  return best || _schRows[0];
+}
+
+function initScheduleSyncForBody(sbd) {
+  stopScheduleSync();
+  if (!sbd || S.SGUIDE || S.stab !== 'days') return;
+  _schRows = [...sbd.querySelectorAll('.sd[data-d] .sr.sr-i')];
+  if (!_schRows.length) return;
+  const nowEl = _schRows.find(el => el.classList.contains('nw'));
+  const target = nowEl || pickScrollScheduleRow(sbd);
+  if (target) activateScheduleRow(target, false);
+}
 
 export function resetSheetCache() {
   _PIDX = null;
@@ -106,7 +167,7 @@ export function nowRow(k) {
   return x;
 }
 
-const clnR = t => String(t).replace(/<[^>]+>/g, '').split(' · ')[0];
+const clnR = t => String(t).replace(/<[^>]+>/g, '').split('\n')[0].split(' · ')[0];
 
 export function nowLine(k) {
   const d = dayObj(k);
@@ -220,7 +281,7 @@ function pidxForBase(bi) {
   return list;
 }
 
-function chipify(tx, bi) {
+function chipifyWithHits(tx, bi) {
   const used = [];
   const hits = [];
   const list = pidxForBase(bi);
@@ -236,14 +297,18 @@ function chipify(tx, bi) {
   hits.sort((a, c) => a.k - c.k);
   let o = '';
   let p = 0;
+  const matched = [];
   for (const h of hits) {
     const s = D.B[h.b].all[h.j];
+    const disp = nm(s[0]);
+    matched.push(s[0]);
+    if (disp && disp !== s[0]) matched.push(disp);
     o +=
       lnk(tx.slice(p, h.k)) +
-      `<button class="pc" data-b="${h.b}" data-j="${h.j}">${svgI(s[3], '')}${nm(s[0])}</button>`;
+      `<button class="pc" data-b="${h.b}" data-j="${h.j}">${svgI(s[3], '')}${disp}</button>`;
     p = h.e;
   }
-  return o + lnk(tx.slice(p));
+  return { html: o + lnk(tx.slice(p)), matched };
 }
 
 // Word-bounded transit regex (prevents false matches like Reiserer/Acherer -> RER)
@@ -251,33 +316,148 @@ const RAIL_RE = /\b(?:TGV|SBB|BOB|WAB|Railjet|RJX|WESTbahn|RER|S-Bahn|S3|S6|U1|U
 const BUS_RE = /\b(?:100E|Bus|Havaist)\b|автобус/i;
 const BOAT_RE = /паром|Şehir Hatları|\b(?:BUDO|IDO|ferry)\b/i;
 
-function sRow(r, bi, isNow) {
-  let tx = r[1];
-  let tag = '';
-  const isBoat = r[2] && BOAT_RE.test(tx);
-  const isRail = r[2] && !isBoat && RAIL_RE.test(tx);
-  const isBus = r[2] && !isBoat && !isRail && BUS_RE.test(tx);
+const DUR_TAIL_RE =
+  /\s*·\s*((?:[≈~]?[\d.,–]+\s*(?:ч|мин)[^·]*·\s*)?[≈~]?[\d.,–]+\s*км|[≈~]?[\d.,–]+\s*(?:ч|мин)[^·]*)$/;
+const HOTEL_CHECKIN_RE = /(?:^|[^а-яёa-z])(?:заселен\w*|размещени\w*|check-?in)/i;
+const HOTEL_CHECKOUT_RE = /(?:^|[^а-яёa-z])(?:выселен\w*|check-?out)/i;
+const HOTEL_LEAVE_RE =
+  /(?:^|[^а-яёa-z])(?:выселен\w*|выезд\w*|выход\s+(?:в|к|на|из|до)(?=$|[^а-яёa-z])|завтрак\s*(?:·|в)\s*отел\w*|check-?out)/i;
+const HOTEL_BASE_RE =
+  /(?:^|[^а-яёa-z])(?:заселен\w*|выселен\w*|размещени\w*|в\s+отел[ьяюе]|к\s+отелю|у\s+отеля|от\s+отеля|из\s+отеля|в\s+отеле|отель(?:\s+или|\s*$|\s*[·.,])|квартир[ауые]|апартамент\w*|на\s+баз[уе]|в\s+баз[уе]|из\s+базы|к\s+базе|домой|дома\s+перед|check-?in|check-?out)/i;
+const AIRPORT_ROW_RE =
+  /(?:^|[^а-яёa-z])(?:прил[её]т\w*|вылет\w*|регистраци\w*\s+и\s+досмотр|cdg|bud|ist)(?=$|[^а-яёa-z])/i;
+
+function mentionsHotelName(plainLow, bObj) {
+  const hn = bObj && bObj.h && bObj.h.n ? String(bObj.h.n).split(/[(:·]/)[0].trim().toLowerCase() : '';
+  return hn.length >= 5 && plainLow.includes(hn);
+}
+
+function addBasePlaceTargets(placeSet, bObj) {
+  if (!bObj) return;
+  const sn = shortN(bObj.n);
+  if (sn) placeSet.add(sn);
+  if (bObj.h && bObj.h.n) placeSet.add(bObj.h.n);
+}
+
+function sRow(r, bi, isNow, dayKey, rowIdx = -1) {
+  const raw = String(r[1] || '');
+  const lines = raw
+    .split('\n')
+    .map(x => x.trim())
+    .filter(Boolean);
+  let headRaw = lines[0] || '';
+  let noteRaw = lines.slice(1).join(' · ');
+  let durTag = '';
+  const isBoat = r[2] && BOAT_RE.test(raw);
+  const isRail = r[2] && !isBoat && RAIL_RE.test(raw);
+  const isBus = r[2] && !isBoat && !isRail && BUS_RE.test(raw);
   if (r[2]) {
-    const m = tx.match(
-      /\s*·\s*((?:[≈~]?[\d.,–]+\s*(?:ч|мин)[^·]*·\s*)?[≈~]?[\d.,–]+\s*км|[≈~]?[\d.,–]+\s*(?:ч|мин)[^·]*)$/
-    );
-    if (m) {
-      tag = `<em>${m[1].trim()}</em>`;
-      tx = tx.slice(0, m.index);
+    const mh = headRaw.match(DUR_TAIL_RE);
+    if (mh) {
+      durTag = mh[1].trim();
+      headRaw = headRaw.slice(0, mh.index).trim();
+    } else if (noteRaw) {
+      const mn = noteRaw.match(DUR_TAIL_RE);
+      if (mn) {
+        durTag = mn[1].trim();
+        noteRaw = noteRaw.slice(0, mn.index).trim();
+      }
     }
   }
   const modeIco = isBoat ? 'boat' : isBus ? 'bus' : isRail ? 'trn' : 'car';
-  return `<div class="sr${r[2] ? ' dr' : ''}${isNow ? ' nw' : ''}"><b>${r[0]}</b><span>${r[2] ? `<i class="cr">${svgI(modeIco, '')}</i>` : ''}${chipify(tx, bi)}${tag}${isNow ? '<i class="nwb">сейчас</i>' : ''}</span></div>`;
+  const headCh = chipifyWithHits(headRaw, bi);
+  const noteCh = noteRaw ? chipifyWithHits(noteRaw, bi) : { html: '', matched: [] };
+  const placeSet = new Set([...headCh.matched, ...noteCh.matched]);
+  const plain = raw.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+  const plainLow = plain.toLowerCase();
+  const dayStops = dayKey ? stopsOf(dayKey) : [];
+  if (dayKey) {
+    const wantAirport = AIRPORT_ROW_RE.test(plainLow);
+    for (const st of dayStops) {
+      const baseN = st.n || '';
+      const dispN = nm(baseN);
+      const coreN = dispN.split(/\s*[(:·]/)[0].trim();
+      if (
+        (baseN.length >= 4 && plainLow.includes(baseN.toLowerCase())) ||
+        (dispN.length >= 4 && plainLow.includes(dispN.toLowerCase())) ||
+        (coreN.length >= 4 && plainLow.includes(coreN.toLowerCase())) ||
+        (wantAirport && st.s && st.s[3] === 'pln')
+      ) {
+        placeSet.add(baseN);
+        if (dispN && dispN !== baseN) placeSet.add(dispN);
+      }
+    }
+    for (const v of D.VIEWPOINTS[dayKey] || []) {
+      const vn = String(v.n || '').trim();
+      const vCore = vn.split(/\s*[(:·]/)[0].trim();
+      if (
+        (vn.length >= 4 && plainLow.includes(vn.toLowerCase())) ||
+        (vCore.length >= 4 && plainLow.includes(vCore.toLowerCase()))
+      ) {
+        placeSet.add(vn);
+      }
+    }
+  }
+  const curObj = D.B[bi] || null;
+  const prevObj = bi > 0 ? D.B[bi - 1] || null : null;
+  const curBase = curObj && shortN(curObj.n);
+  const prevBase = prevObj && shortN(prevObj.n);
+  const isMvd = Boolean(dayKey && D.MVD && D.MVD.has(dayKey) && bi > 0);
+  if (isMvd) {
+    if (
+      prevObj &&
+      ((prevBase && plainLow.includes(prevBase.toLowerCase())) ||
+        mentionsHotelName(plainLow, prevObj) ||
+        HOTEL_CHECKOUT_RE.test(plainLow) ||
+        (rowIdx >= 0 && rowIdx <= 1 && HOTEL_LEAVE_RE.test(plainLow) && !HOTEL_CHECKIN_RE.test(plainLow)))
+    ) {
+      addBasePlaceTargets(placeSet, prevObj);
+    }
+    if (
+      curObj &&
+      ((curBase && plainLow.includes(curBase.toLowerCase())) ||
+        mentionsHotelName(plainLow, curObj) ||
+        HOTEL_CHECKIN_RE.test(plainLow) ||
+        ((rowIdx < 0 || rowIdx >= 2) && HOTEL_BASE_RE.test(plainLow) && !HOTEL_CHECKOUT_RE.test(plainLow)))
+    ) {
+      addBasePlaceTargets(placeSet, curObj);
+    }
+  } else {
+    if (
+      curObj &&
+      ((curBase && plainLow.includes(curBase.toLowerCase())) ||
+        mentionsHotelName(plainLow, curObj) ||
+        HOTEL_BASE_RE.test(plainLow) ||
+        (rowIdx === 0 && !placeSet.size && HOTEL_LEAVE_RE.test(plainLow)))
+    ) {
+      addBasePlaceTargets(placeSet, curObj);
+    }
+    if (prevObj && ((prevBase && plainLow.includes(prevBase.toLowerCase())) || mentionsHotelName(plainLow, prevObj))) {
+      addBasePlaceTargets(placeSet, prevObj);
+    }
+  }
+  const legText = r[2] || isBoat || isRail || isBus ? plain : '';
+  const placesAttr = placeSet.size ? ` data-sp="${escAttr([...placeSet].join('|'))}"` : '';
+  const legAttr = legText ? ` data-sl="${escAttr(legText)}"` : '';
+  const isInter = placeSet.size > 0 || Boolean(legText);
+  const nowPill = isNow ? '<i class="nwb">сейчас</i>' : '';
+  const metaHtml = durTag
+    ? `<div class="sr-meta"><span class="sr-leg">${svgI(modeIco, '')}${escH(durTag)}</span>${nowPill}</div>`
+    : '';
+  const headIco = r[2] && !durTag ? `<i class="cr">${svgI(modeIco, '')}</i>` : '';
+  const subHtml = noteCh.html ? `<div class="sr-sub">${noteCh.html}</div>` : '';
+  return `<div class="sr sr-t${r[2] ? ' dr' : ''}${isNow ? ' nw' : ''}${isInter ? ' sr-i' : ''}"${placesAttr}${legAttr}><b class="sr-tm">${r[0]}</b><span class="sr-rail" aria-hidden="true"><i></i></span><div class="sr-body"><div class="sr-h">${headIco}${headCh.html}${!metaHtml ? nowPill : ''}</div>${subHtml}${metaHtml}</div></div>`;
 }
 
 function chkIn(b) {
   const o = b.h;
   if (!o) return '';
   const io = String(o.io).split(' / ')[0];
-  return `<div class="chk">${svgI('bed', '')}<div><b>${o.n}</b><small>заезд ${io}${o.p ? ' · парковка: ' + o.p : ''}</small></div><a class="btn btn-secondary" href="${o.m}" target="_blank" rel="noopener">${svgI('pin')}На карте</a></div>`;
+  const sp = [shortN(b.n), o.n].filter(Boolean).join('|');
+  return `<div class="chk"${sp ? ` data-sp="${escAttr(sp)}"` : ''}>${svgI('bed', '')}<div><b>${o.n}</b><small>заезд ${io}${o.p ? ' · парковка: ' + o.p : ''}</small></div><a class="btn btn-secondary" href="${o.m}" target="_blank" rel="noopener">${svgI('pin')}На карте</a></div>`;
 }
 
-function sDay(bi, d) {
+function sDay(bi, d, { hideHead = false } = {}) {
   const mv = d.mv;
   const ttl = d.t;
   const b = D.B[bi];
@@ -306,49 +486,183 @@ function sDay(bi, d) {
             : `<strong>Гололёд.</strong> Ночью до ${f.mn}°: утром в тени и на перевалах возможен чёрный лёд — ехать плавно.`
         ]
       : [];
-  const am = [...(d.am || []), ...ice];
   const br = D.BORDER[d.d];
-  return `<div class="sd${d.d === TODAY ? ' today' : ''}" data-d="${d.d}"><div class="sdh"><div class="sdd"><b>${d.d.split('.')[0]}</b><small>${d.wd}</small></div><div class="sdt"><h4>${ttl}</h4><small>${sub}</small>${br ? `<div class="curb">${br}</div>` : ''}</div>${d.d === TODAY ? '<span class="tdy">сегодня</span>' : ''}</div>${am.length ? `<div class="tmr am">${svgI('srise', '')}<div><b>С утра</b>${am.map(t => `<span>${lnk(t)}</span>`).join('')}</div></div>` : ''}${dayWx(bi, d.d)}${d.r.map((r, ri) => sRow(r, bi, ri === nowRow(d.d))).join('')}${d.n ? `<div class="sn"><b>Важно</b><span>${lnk(d.n)}</span></div>` : ''}${D.MVD.has(d.d) ? chkIn(b) : ''}${d.tm ? `<div class="tmr">${svgI('moon', '')}<div><b>На завтра</b>${d.tm.map(t => `<span>${lnk(t)}</span>`).join('')}</div></div>` : ''}</div>`;
+  const am = [...(d.am || []), ...(br ? [br] : []), ...ice];
+  const hdHtml = hideHead
+    ? ''
+    : `<div class="sdh"><div class="sdd"><b>${d.d.split('.')[0]}</b><small>${d.wd}</small></div><div class="sdt"><h4>${ttl}</h4><small>${sub}</small></div>${d.d === TODAY ? '<span class="tdy">сегодня</span>' : ''}</div>`;
+  return `<div class="sd${d.d === TODAY ? ' today' : ''}${hideHead ? ' no-hd' : ''}" data-d="${d.d}">${hdHtml}${am.length ? `<div class="tmr am">${svgI('srise', '')}<div><b>С утра</b>${am.map(t => `<span>${lnk(t)}</span>`).join('')}</div></div>` : ''}${dayWx(bi, d.d)}<div class="stl">${d.r.map((r, ri) => sRow(r, bi, ri === nowRow(d.d), d.d, ri)).join('')}</div>${d.n ? `<div class="sn"><b>Важно</b><span>${lnk(d.n)}</span></div>` : ''}${D.MVD.has(d.d) ? chkIn(b) : ''}${d.tm ? `<div class="tmr">${svgI('moon', '')}<div><b>На завтра</b>${d.tm.map(t => `<span>${lnk(t)}</span>`).join('')}</div></div>` : ''}</div>`;
 }
 
-export function plRow(s, j, bi) {
+const isFreeVal = p => {
+  const s = String(p || '').trim();
+  return !s || /^бесплатно$/i.test(s) || /^0\s*(?:€|eur|chf|huf|ft|₺|try|tl)?$/i.test(s);
+};
+
+function fmtCoords(ll) {
+  if (Array.isArray(ll) && ll.length >= 2) {
+    const lat = Number(ll[0]);
+    const lng = Number(ll[1]);
+    if (Number.isFinite(lat) && Number.isFinite(lng)) return `${lat},${lng}`;
+  }
+  return '';
+}
+
+function parseMapsDest(url) {
+  const s = String(url || '').trim();
+  if (!s) return '';
+  const pinM = s.match(/!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/);
+  if (pinM) return `${pinM[1]},${pinM[2]}`;
+  const atM = s.match(/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/);
+  if (atM) return `${atM[1]},${atM[2]}`;
+  try {
+    const u = new URL(s);
+    const q = u.searchParams.get('destination') || u.searchParams.get('query') || u.searchParams.get('q');
+    if (q) return q.trim();
+  } catch (e) {}
+  return '';
+}
+
+export function parkDirUrl(dest) {
+  if (!dest) return '';
+  let target = '';
+  if (Array.isArray(dest)) {
+    target = fmtCoords(dest);
+  } else if (typeof dest === 'string') {
+    const trimmed = dest.trim();
+    target = /^https?:\/\//i.test(trimmed) ? parseMapsDest(trimmed) : trimmed;
+  } else if (typeof dest === 'object') {
+    target =
+      fmtCoords(dest.pk) ||
+      fmtCoords(dest.pkll) ||
+      parseMapsDest(dest.pku) ||
+      parseMapsDest(dest.u) ||
+      String(dest.pkq || dest.q || (dest.pkp && dest.pkp.n) || dest.pkn || '').trim() ||
+      fmtCoords(dest.ll) ||
+      String(dest.n || '').trim();
+  }
+  target = String(target || '').replace(/\([^)]*\d+\.\d+[^)]*\)/g, '').trim();
+  if (!target) return '';
+  const isCoord = /^-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/.test(target);
+  return `https://www.google.com/maps/dir/?api=1&destination=${isCoord ? target : encodeURIComponent(target)}&travelmode=driving`;
+}
+
+function compactMetaK(raw, { hideDate = false, hasChip = false, hasPk = false } = {}) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  s = s.replace(/\s*·\s*бесплатно\b/gi, '');
+  if (hasChip) {
+    s = s
+      .replace(/\s*\((?:~|≈)?(?:€|CHF|₺)\s*[\d.,–-]+[^)]*\)\s*$/i, '')
+      .replace(/\s*·\s*(?:(?:пасс|CMN)\s+)?(?:€|CHF|₺)\s*[\d.,–-]+(?:\s*(?:онлайн|зима|опц\.?))?\s*$/i, '')
+      .replace(/\s*·\s*[\d.,–-]+\s*(?:TL|TRY|Ft)\s*$/i, '')
+      .replace(/\b(лифт)\s+(?:€|CHF)\s*[\d.,–-]+(?:\s*RT)?/gi, '$1');
+  }
+  if (hideDate) {
+    s = s
+      .replace(/\s*\((?:вечер\s+)?(?:пн|вт|ср|чт|пт|сб|вс)\)/gi, '')
+      .replace(/\s*·\s*(?:Пн|Вт|Ср|Чт|Пт|Сб|Вс)(?=\s*·|\s*$)/g, '')
+      .replace(/^(?:Пн|Вт|Ср|Чт|Пт|Сб|Вс)\s+(?=\d|до\s|общий)/, '')
+      .replace(/(·\s*)(?:Пн|Вт|Ср|Чт|Пт|Сб|Вс)\s+(?=до\s)/g, '$1')
+      .replace(/(\bSixt\s+)(?:Пн|Вт|Ср|Чт|Пт|Сб|Вс)\s+/g, '$1');
+  }
+  if (hasPk) {
+    s = s
+      .replace(/\s*\([^)]*\)\s*$/, '')
+      .replace(/^транзит через\s+/i, 'через ');
+    if (s.length > 18 && s.includes(' · ')) s = s.split(' · ')[0];
+  }
+  return s.replace(/\s{2,}/g, ' ').trim();
+}
+
+const BOOKED_CHIP_RE = /заброн|бронь|✓|✅/i;
+const LEAD_BOOKED_RE = /^(?:[✅✓]\s*)?(?:забронировано|заброн\.?)\s*(?:\([^)]*\)|[:·–-]\s*|\d\d:\d\d\s*(?:·\s*)?)*/i;
+const normUrl = u => String(u || '').trim().replace(/\/+$/, '').toLowerCase();
+const fmtChipLabel = s =>
+  String(s || '')
+    .trim()
+    .replace(/\s*\/\s*2\b/g, ' на двоих')
+    .replace(/^в\s+пассе\s+/i, 'Пасс ');
+
+export function plRow(s, j, bi, opts = {}) {
+  const hideDate = Boolean(opts && opts.hideDate);
   const isFood = s[3] === 'fod' || s[3] === 'cof';
   const tk = D.TICKET && D.TICKET[s[0]];
   const pki = getParkData(s[0], D.PARK[s[0]]);
-  const siteAudit = D.SITE && D.SITE[s[0]];
-  const siteMenu = D.MENU && D.MENU[s[0]];
-  const site = siteAudit || siteMenu || '';
+  const siteUrl = String((D.SITE && D.SITE[s[0]]) || '').trim();
+  const rawMenu = String((D.MENU && D.MENU[s[0]]) || '').trim();
+  const menuUrl = rawMenu && (!siteUrl || normUrl(rawMenu) !== normUrl(siteUrl)) ? rawMenu : '';
   let chip = '';
+  let chipTxt = '';
   if (tk) {
     const p = String(tk.p || '').trim();
-    const isF =
-      !!tk.f && (!p || /^бесплатно$/i.test(p) || /^0\s*(?:€|eur|chf|huf|ft|₺|try|tl)?$/i.test(p));
-    const lbl = isF ? 'Бесплатно' : shortBadge(p, 18);
-    if (lbl) chip = `<span class="pl-tkt${isF ? ' free' : ''}">${escH(lbl)}</span>`;
+    const isF = (!!tk.f && isFreeVal(p)) || isFreeVal(p);
+    if (!isF) {
+      const lbl = fmtChipLabel(shortBadge(p, 22));
+      if (lbl && !isFreeVal(lbl)) {
+        chipTxt = lbl;
+        const isPass = /^пасс\b/i.test(lbl);
+        chip = `<span class="pl-tkt${isPass ? ' pl-tkt-pass' : ''}">${escH(lbl)}</span>`;
+      }
+    }
   } else if (isFood && D.PRICE[s[0]]) {
-    const fm = String(D.PRICE[s[0]]).match(/^((?:~|≈)?(?:(?:€|CHF|₺)\s*[\d.,–-]+|[\d.,–-]+\s*(?:₺|TL|TRY)))/i);
-    if (fm) chip = `<span class="pl-tkt">${escH(fm[1].trim())}</span>`;
+    const prStr = String(D.PRICE[s[0]]);
+    const fm = prStr.match(/^((?:~|≈)?(?:(?:€|CHF|₺)\s*[\d.,–-]+|[\d.,–-]+\s*(?:₺|TL|TRY)))/i);
+    if (fm) {
+      const forTwo = /(?:на\s+двоих|\/\s*2\b)/i.test(prStr);
+      chipTxt = fm[1].trim() + (forTwo ? ' на двоих' : '');
+      chip = `<span class="pl-tkt">${escH(chipTxt)}</span>`;
+    }
+  }
+  const hasBookedChip = BOOKED_CHIP_RE.test(chipTxt);
+  let desc = String(shortOf(s) || '').trim();
+  if (hasBookedChip && LEAD_BOOKED_RE.test(desc)) {
+    desc = desc.replace(LEAD_BOOKED_RE, '').trim();
+    if (!desc && s[6]) {
+      const fb = String(s[6]).replace(LEAD_BOOKED_RE, '').trim();
+      if (fb) desc = fb;
+    }
   }
   let pkTag = '';
   if (pki && (pki.paid === 1 || pki.paid === true) && pki.p) {
-    pkTag = `<span class="pl-pk">${svgI('pkg', '')}${escH(parkShortPrice(pki.p, 18))}</span>`;
+    const pkTxt = parkShortPrice(pki.p, 14);
+    if (pkTxt && !isFreeVal(pkTxt)) {
+      const pkDir = parkDirUrl(D.PARK[s[0]] || pki);
+      pkTag = pkDir
+        ? `<a class="pl-pk" href="${escAttr(pkDir)}" target="_blank" rel="noopener" title="${escAttr('Маршрут к парковке' + (pki.n ? ' · ' + pki.n : ''))}">${svgI('pkg', '')}${escH(pkTxt)}</a>`
+        : `<span class="pl-pk">${svgI('pkg', '')}${escH(pkTxt)}</span>`;
+    }
   }
-  const host = site ? siteHost(site) : '';
-  const sLbl = isFood || (!siteAudit && siteMenu) ? 'Меню' : 'Сайт';
-  const siteLnk = site
-    ? `<a class="mlk" href="${escAttr(site)}" target="_blank" rel="noopener" title="${escAttr(sLbl)}${host ? ' · ' + escAttr(host) : ''}">${svgI('web', '')}${sLbl}</a>`
+  const menuHost = menuUrl ? siteHost(menuUrl) : '';
+  const siteHostStr = siteUrl ? siteHost(siteUrl) : '';
+  const menuLnk = menuUrl
+    ? `<a class="mlk meta-menu" href="${escAttr(menuUrl)}" target="_blank" rel="noopener" title="${escAttr('Меню' + (menuHost ? ' · ' + menuHost : ''))}">${svgI('fod', '')}Меню</a>`
     : '';
-  return `<div class="pl" data-j="${j}"${bi != null ? ` data-b="${bi}"` : ''}><div class="pic">${svgI(s[3], '')}</div><div class="pl-b"><div class="pl-hd"><h4>${escH(nm(s[0]))}</h4>${chip}</div><p>${shortOf(s)}</p><div class="meta"><span class="d">${escH(s[4])}</span><span class="k">${escH(s[5])}</span>${pkTag}<a class="mlk" href="${escAttr(gm(s))}" target="_blank" rel="noopener">${svgI('pin', '')}Google Maps</a>${siteLnk}</div></div></div>`;
+  const siteLnk = siteUrl
+    ? `<a class="mlk meta-site" href="${escAttr(siteUrl)}" target="_blank" rel="noopener" title="${escAttr('Сайт' + (siteHostStr ? ' · ' + siteHostStr : ''))}">${svgI('web', '')}Сайт</a>`
+    : '';
+  const dateHtml = !hideDate && s[4] ? `<span class="d">${escH(s[4])}</span>` : '';
+  let rawK = isFood ? '' : String(s[5] || '').trim();
+  if (rawK && hasBookedChip) {
+    rawK = rawK.replace(LEAD_BOOKED_RE, '').trim();
+  } else if (rawK && /заброн/i.test(desc)) {
+    rawK = rawK.replace(/\s*\bзаброн(?:ировано|\.)?\b/gi, '').trim();
+  }
+  const kTxt = rawK ? compactMetaK(rawK, { hideDate, hasChip: Boolean(chip), hasPk: Boolean(pkTag) }) : '';
+  const kHtml = kTxt ? `<span class="k" title="${escAttr(rawK)}">${escH(kTxt)}</span>` : '';
+  const metaLeft = dateHtml || kHtml ? `<span class="meta-l">${dateHtml}${kHtml}</span>` : '';
+  const descHtml = desc ? `<p>${desc}</p>` : '';
+  return `<div class="pl${isFood ? ' is-food' : ''}" data-j="${j}"${bi != null ? ` data-b="${bi}"` : ''}><div class="pic">${svgI(s[3], '')}</div><div class="pl-b"><div class="pl-hd"><h4>${escH(nm(s[0]))}</h4>${chip}</div>${descHtml}<div class="meta">${metaLeft}<span class="meta-r">${pkTag}<span class="meta-links">${menuLnk}${siteLnk}<a class="mlk meta-gm" href="${escAttr(gm(s))}" target="_blank" rel="noopener">${svgI('pin', '')}Google Maps</a></span></span></div></div></div>`;
 }
 
-function withKinds(rows, i) {
+function withKinds(rows, i, opts = {}) {
   let pk = null;
   return rows
     .map(r => {
       const k = kindOf(r.s[0], i);
       const lab = k !== pk ? `<div class="kd kd-${k}">${kLabel(k, i)}</div>` : '';
       pk = k;
-      return lab + plRow(r.s, r.j, r.bi);
+      return lab + plRow(r.s, r.j, r.bi, opts);
     })
     .join('');
 }
@@ -374,7 +688,7 @@ function baseList(i) {
       const x = D.B[D.DAYPLAN[k].b].days.find(y => y.d === k);
       t = k + (x ? ' ' + x.wd + ' · ' + x.t : '');
     }
-    h += `<div class="grp">${t}</div>` + withKinds(g, i);
+    h += `<div class="grp">${t}</div>` + withKinds(g, i, { hideDate: Boolean(k) });
     g = [];
   };
   rows.forEach(r => {
@@ -392,25 +706,37 @@ export function vpRow(v, d, showDay) {
   let chip = '';
   if (v.tkt) {
     const p = String(v.tkt.p || '').trim();
-    const isF =
-      !!v.tkt.f && (!p || /^бесплатно$/i.test(p) || /^0\s*(?:€|eur|chf|huf|ft|₺|try|tl)?$/i.test(p));
-    const lbl = isF ? 'Бесплатно' : shortBadge(p, 18);
-    if (lbl) chip = `<span class="pl-tkt${isF ? ' free' : ''}">${escH(lbl)}</span>`;
+    const isF = (!!v.tkt.f && isFreeVal(p)) || isFreeVal(p);
+    if (!isF) {
+      const lbl = fmtChipLabel(shortBadge(p, 22));
+      if (lbl && !isFreeVal(lbl)) {
+        const isPass = /^пасс\b/i.test(lbl);
+        chip = `<span class="pl-tkt${isPass ? ' pl-tkt-pass' : ''}">${escH(lbl)}</span>`;
+      }
+    }
   }
   const pkObj = vpParkObj(v);
+  const pkUrl = v.pku || v.pk ? parkDirUrl(v) : '';
+  const pkTitle = 'Маршрут к парковке' + (pkObj && pkObj.n ? ' · ' + pkObj.n : '');
   let pkTag = '';
   if (pkObj && (pkObj.paid === 1 || pkObj.paid === true) && pkObj.p) {
-    pkTag = `<span class="pl-pk">${svgI('pkg', '')}${escH(parkShortPrice(pkObj.p, 18))}</span>`;
+    const pkTxt = parkShortPrice(pkObj.p, 14);
+    if (pkTxt && !isFreeVal(pkTxt)) {
+      pkTag = pkUrl
+        ? `<a class="pl-pk" href="${escAttr(pkUrl)}" target="_blank" rel="noopener" title="${escAttr(pkTitle)}">${svgI('pkg', '')}${escH(pkTxt)}</a>`
+        : `<span class="pl-pk">${svgI('pkg', '')}${escH(pkTxt)}</span>`;
+    }
   }
-  const pkLnk =
-    v.pku || v.pk
-      ? `<a class="mlk" href="${escAttr(vpParkUrl(v))}" target="_blank" rel="noopener">${svgI('car', '')}Парковка</a>`
-      : '';
+  const pkLnk = pkUrl
+    ? `<a class="mlk meta-pk-lnk" href="${escAttr(pkUrl)}" target="_blank" rel="noopener" title="${escAttr(pkTitle)}">${svgI('car', '')}Парковка</a>`
+    : '';
+  const pkGroup = pkTag || pkLnk ? `<span class="meta-pk">${pkTag}${pkLnk}</span>` : '';
   const vHost = v.site ? siteHost(v.site) : '';
   const siteLnk = v.site
-    ? `<a class="mlk" href="${escAttr(v.site)}" target="_blank" rel="noopener" title="${escAttr(v.sitel || 'Официальный сайт')}${vHost ? ' · ' + escAttr(vHost) : ''}">${svgI('web', '')}Сайт</a>`
+    ? `<a class="mlk meta-site" href="${escAttr(v.site)}" target="_blank" rel="noopener" title="${escAttr(v.sitel || 'Официальный сайт')}${vHost ? ' · ' + escAttr(vHost) : ''}">${svgI('web', '')}Сайт</a>`
     : '';
-  return `<div class="pl vp-row${v.t === 'opt' ? ' opt' : ''}" data-vp="${v.id}" data-vpd="${escH(d)}"><div class="pic">${svgI('cam', '')}</div><div class="pl-b"><div class="pl-hd"><h4>${escH(v.n)}${showDay ? ` <span class="vp-day">${escH(d)}</span>` : ''}</h4>${chip}</div><p>${escH(v.cam)}</p><div class="meta"><span class="k">${escH(v.det)}</span>${pkTag}${pkLnk}<a class="mlk" href="${escAttr(vpMapUrl(v))}" target="_blank" rel="noopener">${svgI('pin', '')}Google Maps</a>${siteLnk}</div></div></div>`;
+  const detLine = v.det ? `<div class="vp-det">${escH(v.det)}</div>` : '';
+  return `<div class="pl vp-row${v.t === 'opt' ? ' opt' : ''}" data-vp="${v.id}" data-vpd="${escH(d)}"><div class="pic">${svgI('cam', '')}</div><div class="pl-b"><div class="pl-hd"><h4>${escH(v.n)}${showDay ? ` <span class="vp-day">${escH(d)}</span>` : ''}</h4>${chip}</div><p>${escH(v.cam)}</p>${detLine}<div class="meta"><span class="meta-r">${pkGroup}<span class="meta-links">${siteLnk}<a class="mlk meta-gm" href="${escAttr(vpMapUrl(v))}" target="_blank" rel="noopener">${svgI('pin', '')}Google Maps</a></span></span></div></div></div>`;
 }
 
 export function vpSection(dayKeys) {
@@ -420,15 +746,15 @@ export function vpSection(dayKeys) {
   const showDay = (dayKeys || []).length > 1;
   const q = all.filter(x => x.v.t === 'quick');
   const o = all.filter(x => x.v.t === 'opt');
-  let out = `<div class="grp vp-grp">Фототочки по дороге (${all.length})</div>`;
+  let out = '<div class="grp vp-grp">Фототочки по дороге</div>';
   if (q.length) {
     out +=
-      `<div class="kd vp-kd">${svgI('cam')}Короткие фототочки по пути · 5–15 мин (${q.length})</div>` +
+      `<div class="kd vp-kd">${svgI('cam')}Короткие фототочки по пути · 5–15 мин</div>` +
       q.map(x => vpRow(x.v, x.d, showDay)).join('');
   }
   if (o.length) {
     out +=
-      `<div class="kd kd-base vp-kd">${svgI('eye')}Дольше / в запас — по возможности (${o.length})</div>` +
+      `<div class="kd kd-base vp-kd">${svgI('eye')}Дольше / в запас — по возможности</div>` +
       o.map(x => vpRow(x.v, x.d, showDay)).join('');
   }
   return out;
@@ -444,7 +770,7 @@ export function renderGuide() {
       `<div class="sd"><div class="ckbar"><span>Отмечайте выполненное (сохраняется на устройстве)</span><b>${dn} / ${D.CHECKLIST.length}</b></div>` +
       D.CHECKLIST.map(
         x =>
-          `<label class="ckr${st[x[0]] ? ' dn' : ''}" data-ck="${x[0]}"><input type="checkbox"${st[x[0]] ? ' checked' : ''}><span class="ckb">${svgI('ok', '')}</span><span class="ckt"><span class="ckp">${x[1]}</span><br>${lnk(x[2])}</span></label>`
+          `<label class="ckr${st[x[0]] ? ' ck-dn' : ''}" data-ck="${x[0]}"><input type="checkbox"${st[x[0]] ? ' checked' : ''}><span class="ckb">${svgI('ok', '')}</span><span class="ckt"><span class="ckp">${x[1]}</span><br>${lnk(x[2])}</span></label>`
       ).join('') +
       `</div>`;
   } else if (S.GTAB === 'ref') {
@@ -466,6 +792,7 @@ export function renderGuide() {
 }
 
 export async function openGuide(t = 'chk') {
+  stopScheduleSync();
   clearTimeout(_sheetPopTimer);
   _sheetPopTimer = null;
   const seq = ++_sheetSeq;
@@ -478,7 +805,7 @@ export async function openGuide(t = 'chk') {
   setSheetTabs('guide');
   const gSub = S.TRIP
     ? `${escH(S.TRIP.titleLong || S.TRIP.titleShort)} · ${escH(S.TRIP.dates)}`
-    : 'Eurotour · 7 стран · 20.01–08.02.2027';
+    : 'EuroTour · 7 стран · 20.01–08.02.2027';
   $('#shd').innerHTML = `<div class="num">${svgI('chk', '')}</div><div><div class="nm">Подготовка и справочник</div><div class="sub">${gSub}</div></div><button class="x" id="shx" aria-label="Закрыть">${svgI('x', '')}</button>`;
   $('#shx').onclick = closeSheet;
   sheet.classList.add('on');
@@ -515,11 +842,12 @@ export function renderTab() {
         (st.length
           ? withKinds(
               st.map(s => ({ s: s.s, j: s.si, bi: s.bi })),
-              D.DAYPLAN[S.SDAY].b
+              D.DAYPLAN[S.SDAY].b,
+              { hideDate: true }
             )
           : '<div class="grp">В этот день мест нет</div>') + vpSection([S.SDAY]);
     } else if (S.stab === 'days' && dd) {
-      h = sDay(S.sb, dd);
+      h = sDay(S.sb, dd, { hideHead: true });
     }
   }
   if (S.SDAY && S.stab !== 'home') {
@@ -531,7 +859,7 @@ export function renderTab() {
           ? b.en
               .map((s, j) => [s, j])
               .sort((x, y) => byC(x[0], y[0]))
-              .map(([s, j]) => plRow(s, j))
+              .map(([s, j]) => plRow(s, j, null, { hideDate: true }))
               .join('')
           : '<div class="grp">Остановок по пути нет</div>') + vpSection([b.days[0].d]);
     } else {
@@ -585,6 +913,7 @@ export function renderTab() {
     const t = $('#sbody .today');
     if (t) sbd.scrollTop = t.offsetTop - 8;
     animateSheetBody();
+    initScheduleSyncForBody(sbd);
   }
 }
 
@@ -613,12 +942,27 @@ export async function openSheet(i, tab, dk) {
   const dd = S.SDAY && b.days.find(x => x.d === S.SDAY);
   const legIco = b.leg && b.leg.bus ? 'bus' : b.leg && b.leg.trn ? 'trn' : 'car';
   const legKind = b.leg && b.leg.bus ? 'автобус' : b.leg && b.leg.trn ? 'поезд' : 'перегон';
+  let ddSub = '';
+  if (dd) {
+    const tzOff = S.TRIP && Number.isFinite(S.TRIP.tzOffset) ? S.TRIP.tzOffset : 1;
+    const ss = sunset(S.SDAY, b.ll, tzOff);
+    const isLastSingle = isSingleBase() && D.DKEYS.length && S.SDAY === D.DKEYS[D.DKEYS.length - 1];
+    const isEuroLast = (!S.TRIP || S.TRIP.id === 'eurotour') && S.SDAY === '8.02';
+    const placeCtx = isEuroLast
+      ? 'вылет (BUD)'
+      : isLastSingle
+        ? 'вылет'
+        : dd.mv
+          ? 'ночь ' + shortN(b.n)
+          : 'база ' + shortN(b.n);
+    ddSub = `${dd.d === TODAY ? 'сегодня · ' : ''}${dd.wd}, ${S.SDAY.split('.')[0]} ${monFull(S.SDAY)} · ${placeCtx} · закат ${ss}`;
+  }
 
   $('#shd').innerHTML =
     (S.SLEG === 1
       ? `<div class="num">${svgI(legIco, '')}</div><div><div class="nm">${shortN(D.B[i - 1].n)} → ${shortN(b.n)}</div><div class="sub">${legKind} · ${b.days[0].wd}, ${b.days[0].d} · ${b.leg.t} · ${b.leg.k}</div></div>`
       : dd
-        ? `<div class="num">${S.SDAY.split('.')[0]}</div><div><div class="nm">${dd.t}</div><div class="sub">${dd.wd}, ${S.SDAY.split('.')[0]} ${monFull(S.SDAY)} · база ${shortN(b.n)}</div></div>`
+        ? `<div class="num">${S.SDAY.split('.')[0]}</div><div><div class="nm">${dd.t}</div><div class="sub">${ddSub}</div></div>`
         : `<div class="num">${isSingleBase() ? svgI('bed', '') : i + 1}</div><div><div class="nm">${b.n}</div><div class="sub">${b.dt} · ${b.ni} ${nw(b.ni)} · ${b.w}</div></div>`) +
     `<button class="x" id="shx" aria-label="Закрыть">${svgI('x', '')}</button>`;
   $('#shx').onclick = closeSheet;
@@ -643,6 +987,7 @@ export async function openSheet(i, tab, dk) {
 }
 
 export function closeSheet() {
+  stopScheduleSync();
   clearTimeout(_sheetPopTimer);
   _sheetPopTimer = null;
   document.body.classList.remove('sheet-open');
@@ -812,9 +1157,9 @@ export function initSheetEvents() {
         if (e.target.closest('a')) return;
         e.preventDefault();
         const id = ck.dataset.ck;
-        const on = !ck.classList.contains('dn');
+        const on = !ck.classList.contains('ck-dn');
         setChk(id, on);
-        ck.classList.toggle('dn', on);
+        ck.classList.toggle('ck-dn', on);
         const ip = ck.querySelector('input');
         if (ip) ip.checked = on;
         const st = chkState();
@@ -866,16 +1211,56 @@ export function initSheetEvents() {
         return;
       }
       const r = e.target.closest('.pl,.pc');
-      if (!r) return;
-      closeSheet();
-      const j = +r.dataset.j;
-      const pb = r.dataset.b != null ? +r.dataset.b : S.sb;
-      clearTimeout(_sheetPopTimer);
-      _sheetPopTimer = setTimeout(() => {
-        _sheetPopTimer = null;
-        showPop(pb, j);
-      }, 120);
+      if (r) {
+        closeSheet();
+        const j = +r.dataset.j;
+        const pb = r.dataset.b != null ? +r.dataset.b : S.sb;
+        clearTimeout(_sheetPopTimer);
+        _sheetPopTimer = setTimeout(() => {
+          _sheetPopTimer = null;
+          showPop(pb, j);
+        }, 120);
+        return;
+      }
+      const srEl = e.target.closest('.sr.sr-i, .chk[data-sp]');
+      if (srEl && !S.SGUIDE && S.stab === 'days') {
+        activateScheduleRow(srEl, true);
+      }
     };
+
+    sbd.addEventListener(
+      'scroll',
+      () => {
+        if (S.SGUIDE || S.stab !== 'days' || !_schRows.length || _schRaf) return;
+        _schRaf = requestAnimationFrame(() => {
+          _schRaf = 0;
+          if (S.SGUIDE || S.stab !== 'days' || !_schRows.length) return;
+          const target = pickScrollScheduleRow(sbd);
+          if (target) activateScheduleRow(target, false);
+        });
+      },
+      { passive: true }
+    );
+
+    sbd.addEventListener(
+      'pointermove',
+      e => {
+        if (e.pointerType !== 'mouse' || S.SGUIDE || S.stab !== 'days' || !_schRows.length) return;
+        const srEl = e.target && e.target.closest ? e.target.closest('.sr.sr-i, .chk[data-sp]') : null;
+        if (srEl && srEl !== _schActiveEl) activateScheduleRow(srEl, false);
+      },
+      { passive: true }
+    );
+
+    sbd.addEventListener(
+      'pointerleave',
+      () => {
+        if (S.SGUIDE || S.stab !== 'days' || !_schRows.length) return;
+        const target = pickScrollScheduleRow(sbd);
+        if (target) activateScheduleRow(target, false);
+      },
+      { passive: true }
+    );
 
     wSwipe(sbd, d => {
       if (S.SGUIDE) {

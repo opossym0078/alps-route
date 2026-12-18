@@ -125,35 +125,53 @@ function tileList() {
 export function updOff() {
   const el = document.getElementById('offb');
   if (!el) return;
-  const sp = el.querySelector('span');
-  const em = el.querySelector('em');
+  const pctEl = el.querySelector('.off-pct');
   const meta = offMeta();
   let sv = null;
   try {
     sv = JSON.parse(lsGet(meta.key, meta.fallback) || 'null');
   } catch (e) {}
 
-  el.classList.remove('done');
+  el.classList.remove('done', 'run', 'paused');
+  el.removeAttribute('aria-pressed');
   if (RUN) {
     const n = (LIST && LIST.length) || 1;
-    el.style.setProperty('--p', ((done / n) * 100).toFixed(1) + '%');
-    if (sp) sp.textContent = `Сохраняю… ${Math.floor((done / n) * 100)}%`;
-    if (em) em.textContent = mb(bytes);
+    const pct = Math.min(100, Math.max(0, (done / n) * 100));
+    const pctInt = Math.floor(pct);
+    el.classList.add('run');
+    el.setAttribute('aria-pressed', 'true');
+    el.style.setProperty('--p', pct.toFixed(1) + '%');
+    if (pctEl) pctEl.textContent = `${pctInt}%`;
+    const lbl = `Сохраняю карту… ${pctInt}% (${mb(bytes)}) · нажмите для паузы`;
+    el.title = lbl;
+    el.setAttribute('aria-label', lbl);
     return;
   }
 
-  el.style.setProperty('--p', sv && sv.full ? '0%' : sv && sv.n ? ((sv.done / sv.n) * 100).toFixed(1) + '%' : '0%');
   if (sv && sv.full) {
     el.classList.add('done');
-    if (sp) sp.textContent = '✓ Карта сохранена';
-    if (em) em.textContent = `${mb(sv.b)}${sv.fail ? ` · ${sv.fail} ошиб.` : ''}`;
+    el.setAttribute('aria-pressed', 'true');
+    el.style.setProperty('--p', '100%');
+    if (pctEl) pctEl.textContent = '';
+    const lbl = `Карта сохранена для офлайна (${mb(sv.b)}${sv.fail ? ` · ${sv.fail} ошиб.` : ''})`;
+    el.title = lbl;
+    el.setAttribute('aria-label', lbl);
   } else if (sv && sv.n) {
-    if (sp) sp.textContent = 'Пауза · продолжить сохранение';
-    if (em) em.textContent = `${Math.floor((sv.done / sv.n) * 100)}%`;
+    const pct = Math.min(100, Math.max(0, (sv.done / sv.n) * 100));
+    const pctInt = Math.floor(pct);
+    el.classList.add('paused');
+    el.style.setProperty('--p', pct.toFixed(1) + '%');
+    if (pctEl) pctEl.textContent = `${pctInt}%`;
+    const lbl = `Пауза · ${pctInt}% — нажмите, чтобы продолжить сохранение карты`;
+    el.title = lbl;
+    el.setAttribute('aria-label', lbl);
   } else {
-    if (sp) sp.textContent = 'Сохранить карту для офлайна';
+    el.style.setProperty('--p', '0%');
+    if (pctEl) pctEl.textContent = '';
     const estMb = LIST ? Math.max(1, Math.round((LIST.length * 18) / 1024)) : meta.estMb;
-    if (em) em.textContent = `~${estMb} МБ`;
+    const lbl = `Сохранить карту для офлайна (~${estMb} МБ)`;
+    el.title = lbl;
+    el.setAttribute('aria-label', lbl);
   }
 }
 
@@ -294,6 +312,8 @@ export async function offToggle() {
 }
 
 export function initOffline() {
+  const offb = document.getElementById('offb');
+  if (offb && !offb.onclick) offb.onclick = offToggle;
   if (_offInited) {
     updOff();
     return;

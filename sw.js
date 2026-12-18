@@ -1,5 +1,5 @@
-// Eurotour · офлайн-режим (atomic shell v21 + strict cache-first tiles)
-const V = 'eurotour-shell-v21';
+// Eurotour · офлайн-режим (atomic shell v31 + strict cache-first tiles)
+const V = 'eurotour-shell-v31';
 const PRE = 'tiles-pre';
 const RT = 'tiles-rt';
 const MAX_RT = 1500;
@@ -28,8 +28,10 @@ const SHELL = [
   './js/data.js',
   './js/geo.js',
   './js/icons.js',
+  './js/route-anim.js',
   './js/map.js',
   './js/declutter.js',
+  './js/elev-chart.js',
   './js/ui-cards.js',
   './js/ui-sheet.js',
   './js/weather.js',

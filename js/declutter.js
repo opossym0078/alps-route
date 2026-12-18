@@ -14,6 +14,17 @@ const BASE_GAP_X = 6;
 const BASE_GAP_Y = 4;
 const ANGLE_STEPS = [0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180].map(a => (a * Math.PI) / 180);
 
+// Zoom-proportional screen-length culling constants (Web Mercator px/m)
+const EARTH_CIRCUM_M = 40075016.686;
+const DEG_TO_RAD = Math.PI / 180;
+const MIN_COS_LAT = 0.15;
+const SPAN_DIAG_MULT = 1.45;
+const SPAN_PATH_FRAC = 0.45;
+const XFER_W_MULT = 1.05;
+const XFER_MIN_PX = 110;
+const SEG_W_MULT = 0.8;
+const SEG_MIN_PX = 72;
+
 // Candidate pill offsets (px) covering N/S/E/W and diagonals at 18 / 30 / 44 / 56 px
 const PILL_SHIFTS = [
   [0, 0],
@@ -112,12 +123,26 @@ function unshiftRect(r, ox, oy) {
   };
 }
 
+function passesZoomSpan(meta, zoom, pillW) {
+  if (!meta || zoom == null || !(meta.pathM > 0)) return true;
+  const cosLat = Math.max(MIN_COS_LAT, Math.cos((meta.lat || 0) * DEG_TO_RAD));
+  const pxPerM = (256 * Math.pow(2, zoom)) / (EARTH_CIRCUM_M * cosLat);
+  const visualSpanM = Math.min(meta.pathM, Math.max(meta.diagM * SPAN_DIAG_MULT, meta.pathM * SPAN_PATH_FRAC));
+  const visualPx = visualSpanM * pxPerM;
+  const minPx =
+    meta.kind === 'xfer'
+      ? Math.max(pillW * XFER_W_MULT, XFER_MIN_PX)
+      : Math.max(pillW * SEG_W_MULT, SEG_MIN_PX);
+  return visualPx >= minPx;
+}
+
 export function declutter() {
   const W = innerWidth;
   const H = innerHeight;
   const topH = S.topH;
   const cardsH = S.cardsH;
   const SW = S.SW;
+  const zoom = S.map && typeof S.map.getZoom === 'function' ? S.map.getZoom() : null;
 
   const hit = (r, p) => !(r.right < p.left + 1 || r.left > p.right - 1 || r.bottom < p.top + 1 || r.top > p.bottom - 1);
   const ov = (r, p) => !(r.right <= p.left + 1 || r.left >= p.right - 1 || r.bottom <= p.top + 1 || r.top >= p.bottom - 1);
@@ -195,6 +220,31 @@ export function declutter() {
     return 2;
   };
 
+  const pillLayerByEl = new Map();
+  if (S.lyrSights && typeof S.lyrSights.eachLayer === 'function') {
+    S.lyrSights.eachLayer(layer => {
+      if (!layer) return;
+      const tt = typeof layer.getTooltip === 'function' ? layer.getTooltip() : null;
+      const src =
+        layer._segMeta || layer._segForceShow !== undefined
+          ? layer
+          : tt && (tt._segMeta || tt._segForceShow !== undefined)
+            ? tt
+            : null;
+      const el =
+        (tt && (tt._container || (typeof tt.getElement === 'function' && tt.getElement()))) ||
+        layer._container ||
+        (typeof layer.getElement === 'function' && layer.getElement());
+      if (!el) return;
+      const meta = (src && src._segMeta) || el._segMeta || null;
+      const forceShow = src ? !!src._segForceShow : !!el._segForceShow;
+      const tipLayer = tt || (layer.options && layer.options.direction ? layer : null);
+      if (meta || forceShow || tipLayer) {
+        pillLayerByEl.set(el, { tt: tipLayer, meta, forceShow });
+      }
+    });
+  }
+
   const els = rawEls
     .filter(e => !e.classList.contains('lbase'))
     .map(e => {
@@ -206,15 +256,45 @@ export function declutter() {
       const rawR = e.getBoundingClientRect();
       const tx = e._dcTx || 0;
       const ty = e._dcTy || 0;
+      const prevW = e._dcW || 0;
+      const info = pillLayerByEl.get(e);
+      const tt = (info && info.tt) || null;
+      const segMeta = (info && info.meta) || e._segMeta || null;
+      const forceShow = info ? info.forceShow : !!e._segForceShow;
+      let r0 = unshiftRect(rawR, tx, ty);
+      const wInt = r0.width > 0 ? Math.round(r0.width) : 0;
+      const hInt = r0.height > 0 ? Math.round(r0.height) : 0;
+      const needCenterFix = !!(
+        tt &&
+        wInt > 0 &&
+        hInt > 0 &&
+        (!tt._w || !tt._h) &&
+        tt.options &&
+        tt.options.direction === 'center'
+      );
+      if (needCenterFix) {
+        r0 = unshiftRect(r0, Math.round(wInt / 2), Math.round(hInt / 2));
+      }
+      const pillW = wInt > 0 ? wInt : prevW;
       return {
         e,
+        tt,
         tx,
         ty,
-        pri: pri(e),
-        r0: unshiftRect(rawR, tx, ty),
+        prevW,
+        vis: e.style.visibility,
+        text: e.textContent,
+        pri: forceShow ? 4.5 : pri(e),
+        r0,
+        wInt,
+        hInt,
+        pillW,
+        needCenterFix,
+        segMeta,
+        forceShow,
         sel: e.classList.contains('sel'),
         wk: isWk,
-        keepVis: (isLift && !isSh) || (isLeg && e.classList.contains('trn') && !isSh) || isXfer,
+        keepVis: forceShow || (isLift && !isSh) || (isLeg && e.classList.contains('trn') && !isSh) || isXfer,
         pill: isWk || isXfer || isLeg || isLift
       };
     })
@@ -350,96 +430,109 @@ export function declutter() {
 
   // Solve pills and sight labels
   const pillWrites = [];
-  els.forEach(({ e, tx, ty, r0, sel, wk, keepVis, pill }) => {
-    if (sel) {
-      placed.push(r0);
-      if (tx || ty || e.style.visibility) pillWrites.push([e, 0, 0, '']);
-      return;
-    }
-    if (selTx && e.textContent === selTx) {
-      if (tx || ty || e.style.visibility !== 'hidden') pillWrites.push([e, 0, 0, 'hidden']);
-      return;
-    }
-    if (!r0.width || !r0.height) {
-      if (tx || ty || e.style.visibility) pillWrites.push([e, 0, 0, '']);
-      return;
-    }
-
-    if (pill) {
-      let nextDx = 0;
-      let nextDy = 0;
-      let nextVis = '';
-      let ok = false;
-      for (const [dx, dy] of PILL_SHIFTS) {
-        const r = {
-          left: r0.left + dx,
-          right: r0.right + dx,
-          top: r0.top + dy,
-          bottom: r0.bottom + dy,
-          width: r0.width,
-          height: r0.height
-        };
-        if (inBox(r) && !placed.some(p => hit(r, p))) {
-          nextDx = dx;
-          nextDy = dy;
-          placed.push(r);
-          ok = true;
-          break;
+  const centerFixWrites = [];
+  els.forEach(
+    ({ e, tt, tx, ty, prevW, vis, text, r0, wInt, hInt, pillW, needCenterFix, segMeta, forceShow, sel, wk, keepVis, pill }) => {
+      if (needCenterFix) {
+        centerFixWrites.push([tt, wInt, hInt]);
+      }
+      if (sel) {
+        placed.push(r0);
+        if (tx || ty || vis) pillWrites.push([e, 0, 0, '', pillW]);
+        return;
+      }
+      if (selTx && text === selTx) {
+        if (tx || ty || vis !== 'hidden') pillWrites.push([e, 0, 0, 'hidden', pillW]);
+        return;
+      }
+      // Zoom-proportional screen-length culling before collision placement so hidden pills never block slots
+      if (pill && segMeta && !forceShow && !passesZoomSpan(segMeta, zoom, pillW)) {
+        if (tx || ty || vis !== 'hidden' || (wInt > 0 && prevW !== wInt)) {
+          pillWrites.push([e, 0, 0, 'hidden', pillW]);
         }
+        return;
+      }
+      if (!r0.width || !r0.height) {
+        if (tx || ty || vis) pillWrites.push([e, 0, 0, '', pillW]);
+        return;
       }
 
-      if (!ok) {
-        if ((keepVis || wk) && onScreen(r0)) {
-          let best = null;
-          let bestScore = Infinity;
-          for (const [dx, dy] of PILL_SHIFTS) {
-            const r = {
-              left: r0.left + dx,
-              right: r0.right + dx,
-              top: r0.top + dy,
-              bottom: r0.bottom + dy,
-              width: r0.width,
-              height: r0.height
-            };
-            let xfOv = 0;
-            for (const x of xfRects) xfOv += overlapArea(r, x);
-            let ovSum = 0;
-            for (const p of placed) ovSum += overlapArea(r, p);
-            const oob =
-              Math.max(0, SW + 4 - r.left) +
-              Math.max(0, r.right - (W - 4)) +
-              Math.max(0, topH + 2 - r.top) +
-              Math.max(0, r.bottom - (H - cardsH - 2));
-            const score = xfOv * 500 + ovSum + oob * 80 + Math.hypot(dx, dy) * 0.4;
-            if (score < bestScore) {
-              bestScore = score;
-              best = { dx, dy, r, xfOv, oob };
-            }
+      if (pill) {
+        let nextDx = 0;
+        let nextDy = 0;
+        let nextVis = '';
+        let ok = false;
+        for (const [dx, dy] of PILL_SHIFTS) {
+          const r = {
+            left: r0.left + dx,
+            right: r0.right + dx,
+            top: r0.top + dy,
+            bottom: r0.bottom + dy,
+            width: r0.width,
+            height: r0.height
+          };
+          if (inBox(r) && !placed.some(p => hit(r, p))) {
+            nextDx = dx;
+            nextDy = dy;
+            placed.push(r);
+            ok = true;
+            break;
           }
-          if (best && (keepVis || (best.xfOv === 0 && best.oob === 0))) {
-            nextDx = best.dx;
-            nextDy = best.dy;
-            placed.push(best.r);
+        }
+
+        if (!ok) {
+          if ((keepVis || wk) && onScreen(r0)) {
+            let best = null;
+            let bestScore = Infinity;
+            for (const [dx, dy] of PILL_SHIFTS) {
+              const r = {
+                left: r0.left + dx,
+                right: r0.right + dx,
+                top: r0.top + dy,
+                bottom: r0.bottom + dy,
+                width: r0.width,
+                height: r0.height
+              };
+              let xfOv = 0;
+              for (const x of xfRects) xfOv += overlapArea(r, x);
+              let ovSum = 0;
+              for (const p of placed) ovSum += overlapArea(r, p);
+              const oob =
+                Math.max(0, SW + 4 - r.left) +
+                Math.max(0, r.right - (W - 4)) +
+                Math.max(0, topH + 2 - r.top) +
+                Math.max(0, r.bottom - (H - cardsH - 2));
+              const score = xfOv * 500 + ovSum + oob * 80 + Math.hypot(dx, dy) * 0.4;
+              if (score < bestScore) {
+                bestScore = score;
+                best = { dx, dy, r, xfOv, oob };
+              }
+            }
+            if (best && (keepVis || (best.xfOv === 0 && best.oob === 0))) {
+              nextDx = best.dx;
+              nextDy = best.dy;
+              placed.push(best.r);
+            } else {
+              nextVis = 'hidden';
+            }
           } else {
             nextVis = 'hidden';
           }
-        } else {
-          nextVis = 'hidden';
         }
+
+        if (nextDx !== tx || nextDy !== ty || vis !== nextVis || (wInt > 0 && prevW !== wInt)) {
+          pillWrites.push([e, nextDx, nextDy, nextVis, pillW]);
+        }
+        return;
       }
 
-      if (nextDx !== tx || nextDy !== ty || e.style.visibility !== nextVis) {
-        pillWrites.push([e, nextDx, nextDy, nextVis]);
+      const nextVis = !inBox(r0) || placed.some(p => hit(r0, p)) ? 'hidden' : '';
+      if (!nextVis) placed.push(r0);
+      if (tx || ty || vis !== nextVis) {
+        pillWrites.push([e, 0, 0, nextVis, pillW]);
       }
-      return;
     }
-
-    const nextVis = !inBox(r0) || placed.some(p => hit(r0, p)) ? 'hidden' : '';
-    if (!nextVis) placed.push(r0);
-    if (tx || ty || e.style.visibility !== nextVis) {
-      pillWrites.push([e, 0, 0, nextVis]);
-    }
-  });
+  );
 
   // Phase 3: Pure DOM write batch (CSS custom props --ox/--oy drive transform: translate() in map.css;
   // independent CSS translate shifts pills on GPU without touching Leaflet's style.transform)
@@ -458,9 +551,16 @@ export function declutter() {
 
   dirWrites.forEach(([t, bestD]) => setDir(t, bestD));
 
-  pillWrites.forEach(([e, dx, dy, vis]) => {
+  centerFixWrites.forEach(([tt, w, h]) => {
+    tt._w = w;
+    tt._h = h;
+    if (tt._map && typeof tt._updatePosition === 'function') tt._updatePosition();
+  });
+
+  pillWrites.forEach(([e, dx, dy, vis, w]) => {
     e._dcTx = dx;
     e._dcTy = dy;
+    if (w > 0) e._dcW = w;
     const tr = dx || dy ? `${dx}px ${dy}px` : '';
     if (e.style.translate !== tr) e.style.translate = tr;
     if (e.style.visibility !== vis) e.style.visibility = vis;

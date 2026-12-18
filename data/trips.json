@@ -37,11 +37,11 @@
     },
     {
       "id": "eurotour",
-      "titleLong": "Eurotour · 7 стран",
-      "titleShort": "Eurotour · 7 стран",
-      "titleMin": "Eurotour",
+      "titleLong": "EuroTour · 7 стран",
+      "titleShort": "EuroTour · 7 стран",
+      "titleMin": "EuroTour",
       "dates": "20.01–8.02",
-      "docTitle": "Eurotour · 20 янв – 8 фев 2027",
+      "docTitle": "EuroTour · 20 янв – 8 фев 2027",
       "cc": "fr",
       "tz": "Europe/Berlin",
       "tzOffset": 1,
@@ -56,7 +56,7 @@
       "offEstMb": 43,
       "singleBase": false,
       "overview": {
-        "title": "Eurotour",
+        "title": "EuroTour",
         "countries": [
           "fr",
           "de",
@@ -66,7 +66,7 @@
           "it",
           "hu"
         ],
-        "statsSub": "8 баз · авто 11 сут. + 3 поезда",
+        "statsSub": "8 баз · авто 11 дней + 3 поезда",
         "nights": 19,
         "inTitle": "Прилёт",
         "inDate": "ср 20.01",

@@ -7,6 +7,7 @@ import {
   WIDE,
   RM,
   TODAY,
+  escH,
   escAttr,
   lsSet,
   setCtry,
@@ -17,6 +18,7 @@ import {
 import {
   D,
   isSingleBase,
+  nw,
   getTripSeq,
   bumpTripSeq,
   loadTripsRegistry,
@@ -77,8 +79,20 @@ addEventListener('unhandledrejection', e => {
 });
 
 // Android MainActivity.java hardware Back button & desktop Escape contract
-// Priority: #sheet -> #pop -> DAY -> LEGM -> cur > 0 -> 0 (allow exit)
+// Priority: #tripMenu -> #sheet -> #pop -> DAY -> LEGM -> cur > 0 -> 0 (allow exit)
+function closeTripMenu() {
+  const menu = $('#tripMenu');
+  const btn = $('#tripBtn');
+  if (menu && !menu.hidden) menu.hidden = true;
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
 function eurotourBack() {
+  const menu = $('#tripMenu');
+  if (menu && !menu.hidden) {
+    closeTripMenu();
+    return 1;
+  }
   const sheet = $('#sheet');
   const pop = $('#pop');
   if (sheet && sheet.classList.contains('on')) {
@@ -120,7 +134,7 @@ function curTripIdx() {
 
 function renderTripHeader(trip) {
   if (!trip) return;
-  document.title = trip.docTitle || trip.titleLong || 'Eurotour';
+  document.title = trip.docTitle || trip.titleLong || 'EuroTour';
   const hLong = $('#top h1 .h-long');
   const hShort = $('#top h1 .h-short');
   const hMin = $('#top h1 .h-min');
@@ -133,23 +147,6 @@ function renderTripHeader(trip) {
   const multi = S.TRIPS.length > 1;
   document.body.classList.toggle('has-multi-trip', multi);
   const idx = curTripIdx();
-
-  const prevBtn = $('#tripPrev');
-  const nextBtn = $('#tripNext');
-  if (prevBtn) {
-    prevBtn.hidden = !multi;
-    prevBtn.disabled = idx <= 0;
-    const pt = idx > 0 ? S.TRIPS[idx - 1] : null;
-    prevBtn.title = pt ? pt.titleShort || pt.titleLong || '' : '';
-    prevBtn.setAttribute('aria-label', pt ? `Поездка: ${pt.titleShort}` : 'Предыдущая поездка');
-  }
-  if (nextBtn) {
-    nextBtn.hidden = !multi;
-    nextBtn.disabled = idx < 0 || idx >= S.TRIPS.length - 1;
-    const nt = idx >= 0 && idx < S.TRIPS.length - 1 ? S.TRIPS[idx + 1] : null;
-    nextBtn.title = nt ? nt.titleShort || nt.titleLong || '' : '';
-    nextBtn.setAttribute('aria-label', nt ? `Поездка: ${nt.titleShort}` : 'Следующая поездка');
-  }
 
   const peekL = $('#tripPeekL');
   const peekR = $('#tripPeekR');
@@ -170,15 +167,24 @@ function renderTripHeader(trip) {
     }
   }
 
-  const dots = $('#tripDots');
-  if (dots) {
-    dots.hidden = !multi;
+  const tripBtn = $('#tripBtn');
+  if (tripBtn) {
+    tripBtn.disabled = !multi;
+    tripBtn.setAttribute('aria-expanded', 'false');
+  }
+  const menu = $('#tripMenu');
+  if (menu) {
+    menu.hidden = true;
     if (multi) {
-      dots.innerHTML = S.TRIPS.map((t, i) => {
+      menu.innerHTML = S.TRIPS.map((t, i) => {
         const on = i === idx;
-        const lbl = escAttr(t.titleShort || t.id);
-        return `<button class="tdot${on ? ' on' : ''}" type="button" role="tab" aria-selected="${on}" data-trip="${escAttr(t.id)}" aria-label="${lbl}" title="${lbl}"><i></i></button>`;
+        const name = (t.overview && t.overview.title) || t.titleShort || t.id;
+        const nights = t.overview && Number(t.overview.nights);
+        const meta = [t.dates || '', nights ? `${nights} ${nw(nights)}` : ''].filter(Boolean).join(' · ');
+        return `<button class="trip-opt${on ? ' on' : ''}" type="button" role="menuitemradio" aria-checked="${on}" data-trip="${escAttr(t.id)}"><span class="trip-opt-dot" style="background:var(--c-${escAttr(t.cc || 'fr')})"></span><span class="trip-opt-tx"><b>${escH(name)}</b>${meta ? `<small>${escH(meta)}</small>` : ''}</span>${on ? '<svg class="trip-opt-chk" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>' : ''}</button>`;
       }).join('');
+    } else {
+      menu.innerHTML = '';
     }
   }
 
@@ -231,6 +237,7 @@ export async function switchTrip(
   const dir = slideDir || (prevIdx >= 0 && nextIdx !== prevIdx ? (nextIdx > prevIdx ? 1 : -1) : 0);
 
   const seq = bumpTripSeq(trip.id);
+  closeTripMenu();
   resetMapForTrip();
   resetSheetCache();
   resetOfflineForTrip();
@@ -296,23 +303,33 @@ function stepTrip(delta) {
 
 function initTripCarousel() {
   const topEl = $('#top');
-  const prevBtn = $('#tripPrev');
-  const nextBtn = $('#tripNext');
   const peekL = $('#tripPeekL');
   const peekR = $('#tripPeekR');
-  const dots = $('#tripDots');
+  const tripBtn = $('#tripBtn');
+  const tripMenu = $('#tripMenu');
 
-  if (prevBtn) prevBtn.onclick = () => stepTrip(-1);
-  if (nextBtn) nextBtn.onclick = () => stepTrip(1);
   if (peekL) peekL.onclick = () => stepTrip(-1);
   if (peekR) peekR.onclick = () => stepTrip(1);
-  if (dots) {
-    dots.onclick = e => {
+  if (tripBtn && tripMenu) {
+    tripBtn.onclick = e => {
+      if (S.TRIPS.length < 2) return;
+      e.stopPropagation();
+      const willOpen = tripMenu.hidden;
+      tripMenu.hidden = !willOpen;
+      tripBtn.setAttribute('aria-expanded', String(willOpen));
+    };
+    tripMenu.onclick = e => {
       const b = e.target.closest('[data-trip]');
       if (!b || !b.dataset.trip) return;
+      closeTripMenu();
       if (S.TRIP && S.TRIP.id === b.dataset.trip) return;
       switchTrip(b.dataset.trip, { userInitiated: true });
     };
+    document.addEventListener('click', e => {
+      if (tripMenu.hidden) return;
+      if (e.target.closest('#tripMenu,#tripBtn')) return;
+      closeTripMenu();
+    });
   }
 
   if (!topEl) return;
@@ -440,7 +457,7 @@ function initTripCarousel() {
 
 function initInteractions() {
   // Subtle haptics on interactive taps
-  const HAPTIC_SEL = 'button,.btn,.dy,.sg,.pl,.x,.tabs button,a,.card2,.tdot,.trip-arr,.trip-peek';
+  const HAPTIC_SEL = 'button,.btn,.dy,.sg,.pl,.x,.tabs button,a,.card2,.trip-btn,.trip-opt,.trip-peek';
   const hz = n => {
     try {
       if (window.EurotourApp) {
@@ -629,11 +646,11 @@ function initResizeSync() {
 
 const FALLBACK_TRIP = {
   id: 'eurotour',
-  titleLong: 'Eurotour · 7 стран',
-  titleShort: 'Eurotour · 7 стран',
-  titleMin: 'Eurotour',
+  titleLong: 'EuroTour · 7 стран',
+  titleShort: 'EuroTour · 7 стран',
+  titleMin: 'EuroTour',
   dates: '20.01–8.02',
-  docTitle: 'Eurotour · 20 янв – 8 фев 2027',
+  docTitle: 'EuroTour · 20 янв – 8 фев 2027',
   cc: 'fr',
   tz: 'Europe/Berlin',
   tzOffset: 1,
