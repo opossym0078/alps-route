@@ -2,7 +2,7 @@
 
 import { S, lsGet, lsSet, showToast } from './state.js';
 import { rtSegs, daySegs } from './geo.js';
-import { D } from './data.js';
+import { D, getTripCore } from './data.js';
 
 const SWOK =
   'serviceWorker' in navigator &&
@@ -12,16 +12,17 @@ const SWOK =
 const TKEY = (st, z, x, y) => `https://t.local/${st}/${z}/${x}/${y}`;
 const STATIC_ESTIMATE_MB = 43;
 
-let LIST = null;
+const LIST_BY_TRIP = new Map();
 let RUN = false;
+let RUN_TRIP_ID = null;
 let done = 0;
 let bytes = 0;
 let fail = 0;
 let _offRunSeq = 0;
 let _offInited = false;
 
-function offMeta() {
-  const t = S.TRIP;
+function offMeta(tripId = null) {
+  const t = (tripId && Array.isArray(S.TRIPS) && S.TRIPS.find(x => x.id === tripId)) || S.TRIP;
   return {
     id: (t && t.id) || 'eurotour',
     key: (t && t.offKey) || 'eurotour_off_v3',
@@ -32,8 +33,9 @@ function offMeta() {
 
 export function resetOfflineForTrip() {
   RUN = false;
+  RUN_TRIP_ID = null;
   ++_offRunSeq;
-  LIST = null;
+  LIST_BY_TRIP.clear();
   done = 0;
   bytes = 0;
   fail = 0;
@@ -48,8 +50,11 @@ const mb = b =>
     : Math.max(1, Math.round(b / 1024)) + ' КБ';
 
 // Computed lazily ONLY when user taps the offline download button
-function tileList() {
-  if (LIST) return LIST;
+function tileList(tripId = null) {
+  const meta = offMeta(tripId);
+  const cached = LIST_BY_TRIP.get(meta.id);
+  if (cached) return cached;
+  const src = getTripCore(meta.id) || D;
   const set = new Set();
   const add = (z, x, y) => set.add(z + '/' + x + '/' + y);
   const tx = (lo, z) => Math.floor(((lo + 180) / 360) * 2 ** z);
@@ -66,15 +71,15 @@ function tileList() {
   };
 
   const lines = [
-    ...D.B.flatMap(b => rtSegs(b.route).map(sg => sg.p)),
-    ...Object.values(D.DAYR || {}).flatMap(r => daySegs(r).map(sg => sg.p)),
-    ...(D.WALK || []).map(w => w.c),
-    ...(D.LIFT || []).map(lf => lf.c)
+    ...(src.B || []).flatMap(b => rtSegs(b.route).map(sg => sg.p)),
+    ...Object.values(src.DAYR || {}).flatMap(r => daySegs(r).map(sg => sg.p)),
+    ...(src.WALK || []).map(w => w.c),
+    ...(src.LIFT || []).map(lf => lf.c)
   ].filter(l => l && l.length);
 
   const pts = [
-    ...D.B.map(b => b.ll),
-    ...D.B.flatMap(b => b.all.map(s => [s[1], s[2]]))
+    ...(src.B || []).map(b => b.ll),
+    ...(src.B || []).flatMap(b => (b.all || []).map(s => [s[1], s[2]]))
   ].filter(Boolean);
 
   let a0 = 90;
@@ -89,7 +94,10 @@ function tileList() {
   };
   lines.forEach(l => l.forEach(expand));
   pts.forEach(expand);
-  if (a0 > a1 || o0 > o1) return (LIST = []);
+  if (a0 > a1 || o0 > o1) {
+    LIST_BY_TRIP.set(meta.id, []);
+    return [];
+  }
   a0 -= 0.2;
   a1 += 0.2;
   o0 -= 0.2;
@@ -119,14 +127,24 @@ function tileList() {
     box(p[0], p[1], 1.0, 14);
     box(p[0], p[1], 0.6, 15);
   });
-  return (LIST = [...set]);
+  const list = [...set];
+  LIST_BY_TRIP.set(meta.id, list);
+  return list;
 }
 
-export function updOff() {
-  const el = document.getElementById('offb');
+function paintOffBtn(el) {
   if (!el) return;
+  const tripId = el.dataset.offTrip || (S.TRIP && S.TRIP.id) || 'eurotour';
+  if (!el._offBound) {
+    el._offBound = true;
+    el.onclick = e => {
+      e.stopPropagation();
+      offToggle(el.dataset.offTrip || null);
+    };
+  }
   const pctEl = el.querySelector('.off-pct');
-  const meta = offMeta();
+  const meta = offMeta(tripId);
+  const cachedList = LIST_BY_TRIP.get(meta.id) || null;
   let sv = null;
   try {
     sv = JSON.parse(lsGet(meta.key, meta.fallback) || 'null');
@@ -134,8 +152,8 @@ export function updOff() {
 
   el.classList.remove('done', 'run', 'paused');
   el.removeAttribute('aria-pressed');
-  if (RUN) {
-    const n = (LIST && LIST.length) || 1;
+  if (RUN && RUN_TRIP_ID === meta.id) {
+    const n = (cachedList && cachedList.length) || 1;
     const pct = Math.min(100, Math.max(0, (done / n) * 100));
     const pctInt = Math.floor(pct);
     el.classList.add('run');
@@ -168,16 +186,25 @@ export function updOff() {
   } else {
     el.style.setProperty('--p', '0%');
     if (pctEl) pctEl.textContent = '';
-    const estMb = LIST ? Math.max(1, Math.round((LIST.length * 18) / 1024)) : meta.estMb;
+    const estMb = cachedList ? Math.max(1, Math.round((cachedList.length * 18) / 1024)) : meta.estMb;
     const lbl = `Сохранить карту для офлайна (~${estMb} МБ)`;
     el.title = lbl;
     el.setAttribute('aria-label', lbl);
   }
 }
 
-export async function offToggle() {
-  if (RUN) {
+export function updOff() {
+  const btns = [...document.querySelectorAll('[data-off-trip]')];
+  const fallback = document.getElementById('offb');
+  if (fallback && !btns.includes(fallback)) btns.push(fallback);
+  for (let i = 0; i < btns.length; i++) paintOffBtn(btns[i]);
+}
+
+export async function offToggle(tripId = null) {
+  const meta = offMeta(tripId);
+  if (RUN && RUN_TRIP_ID === meta.id) {
     RUN = false;
+    RUN_TRIP_ID = null;
     updOff();
     return;
   }
@@ -199,14 +226,14 @@ export async function offToggle() {
     navigator.storage.persist().catch(() => {});
   }
 
-  const meta = offMeta();
   const runToken = ++_offRunSeq;
   RUN = true;
+  RUN_TRIP_ID = meta.id;
   done = 0;
   bytes = 0;
   fail = 0;
   let i = 0;
-  const L = tileList();
+  const L = tileList(meta.id);
   updOff();
 
   // Inside Android EurotourApp, MainActivity.handleTile() already persists tiles
@@ -217,6 +244,7 @@ export async function offToggle() {
   } catch (e) {
     if (runToken === _offRunSeq) {
       RUN = false;
+      RUN_TRIP_ID = null;
       updOff();
       showToast('Не удалось открыть хранилище кэша', 4000);
     }
@@ -300,6 +328,7 @@ export async function offToggle() {
     lsSet(meta.key, JSON.stringify({ n: L.length, done, b: bytes, fail, full, t: Date.now() }));
   }
   RUN = false;
+  RUN_TRIP_ID = null;
   updOff();
   showToast(
     full
@@ -312,8 +341,6 @@ export async function offToggle() {
 }
 
 export function initOffline() {
-  const offb = document.getElementById('offb');
-  if (offb && !offb.onclick) offb.onclick = offToggle;
   if (_offInited) {
     updOff();
     return;

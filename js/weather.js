@@ -2,7 +2,10 @@
 
 import { S, $, iso, TODAY, lsGet, lsSet } from './state.js';
 import { svgI } from './icons.js';
-import { D, getTripSeq } from './data.js';
+import { D, getTripSeq, getTripCore } from './data.js';
+
+const _wxByTrip = new Map();
+const _wxBgLoading = new Set();
 
 export const SRC = {
   'Франция': ['Météo-France', 'https://meteofrance.com/'],
@@ -188,24 +191,63 @@ export function srcLinks(i) {
   }</small></div>`;
 }
 
-export function paintWx() {
-  if (!S.WX || !S.WX.b) return;
-  D.B.forEach((b, i) => {
-    const ks = b.days.map(d => iso(d.d));
-    const k = TODAY && b.days.some(d => d.d === TODAY) ? iso(TODAY) : ks[0];
-    const f = fmtD(S.WX.b[i], k);
+function isoForTrip(d, trip) {
+  const [dd, mm] = String(d || '').split('.');
+  const yr = (trip && trip.startIso && trip.startIso.slice(0, 4)) || '2027';
+  return `${yr}-${String(mm || '01').padStart(2, '0')}-${String(dd || '01').padStart(2, '0')}`;
+}
+
+function paintTripWx(trip, wxObj) {
+  if (!trip || !wxObj || !Array.isArray(wxObj.b)) return;
+  const isActive = !!(S.TRIP && S.TRIP.id === trip.id);
+  const core = getTripCore(trip.id) || (isActive ? D : null);
+  const bases = (core && core.B) || [];
+  if (!bases.length) return;
+  const tripToday =
+    isActive
+      ? TODAY
+      : S.ACTIVE_TODAY_TRIP && S.ACTIVE_TODAY_TRIP.id === trip.id
+        ? S.ACTIVE_TODAY_KEY
+        : null;
+
+  bases.forEach((b, i) => {
+    const ks = (b.days || []).map(d => isoForTrip(d.d, trip));
+    if (!ks.length) return;
+    const isTodayBase = !!(tripToday && b.days.some(d => d.d === tripToday));
+    const k = isTodayBase ? isoForTrip(tripToday, trip) : ks[0];
+    const f = fmtD(wxObj.b[i], k);
     if (!f) return;
-    const all = ks.map(x => fmtD(S.WX.b[i], x)).filter(Boolean);
+    const all = ks.map(x => fmtD(wxObj.b[i], x)).filter(Boolean);
     const mx = Math.max(...all.map(x => x.mx));
     const mn = Math.min(...all.map(x => x.mn));
-    const wel = $('#wx' + i);
-    if (wel) {
-      wel.innerHTML =
-        TODAY && k === iso(TODAY)
-          ? `<b>сегодня ${f.mx}° / ${f.mn}°</b><small>${f.c}</small>`
-          : `<b>${mn === mx ? mx : `${mn}…${mx}`}°</b><small>${f.c}</small>`;
+    const html =
+      isTodayBase
+        ? `<b>сегодня ${f.mx}° / ${f.mn}°</b><small>${f.c}</small>`
+        : `<b>${mn === mx ? mx : `${mn}…${mx}`}°</b><small>${f.c}</small>`;
+
+    const scoped = document.querySelector(`[data-wx-trip="${trip.id}"][data-wx-b="${i}"]`);
+    if (scoped) scoped.innerHTML = html;
+    if (isActive) {
+      const legacy = $('#wx' + i);
+      if (legacy && legacy !== scoped) legacy.innerHTML = html;
     }
   });
+}
+
+export function paintWx() {
+  if (S.TRIP) {
+    if (S.WX && S.WX._tripId === S.TRIP.id) {
+      _wxByTrip.set(S.TRIP.id, S.WX);
+    } else {
+      S.WX = _wxByTrip.get(S.TRIP.id) || null;
+    }
+  }
+  const trips = Array.isArray(S.TRIPS) && S.TRIPS.length ? S.TRIPS : S.TRIP ? [S.TRIP] : [];
+  for (let i = 0; i < trips.length; i++) {
+    const t = trips[i];
+    const wxObj = _wxByTrip.get(t.id) || (S.TRIP && S.TRIP.id === t.id && S.WX && (!S.WX._tripId || S.WX._tripId === t.id) ? S.WX : null);
+    if (wxObj) paintTripWx(t, wxObj);
+  }
   if (S.actions.refreshDayCard) S.actions.refreshDayCard();
   const sheet = $('#sheet');
   if (sheet && sheet.classList.contains('on') && !S.SGUIDE && S.actions.renderTab) {
@@ -213,36 +255,10 @@ export function paintWx() {
   }
 }
 
-export async function loadWx() {
-  const trip = S.TRIP;
-  const seq = getTripSeq();
+async function fetchTripWx(trip, bases) {
   const isEuro = !trip || trip.id === 'eurotour';
   const tzName = (trip && trip.tz) || 'Europe/Berlin';
   const tzOffset = trip && Number.isFinite(trip.tzOffset) ? trip.tzOffset : 1;
-  const wxKey = (trip && trip.wxKey) || 'eurotour_wx3';
-  const wxFallback = (trip && trip.wxFallback) || (isEuro ? 'alps_wx3' : null);
-  const bases = D.B.map(b => b.ll);
-
-  S.WX = null;
-  S.WXERR = false;
-
-  if (!bases.length) return;
-
-  try {
-    const cached = JSON.parse(lsGet(wxKey, wxFallback) || 'null');
-    if (cached && Array.isArray(cached.b) && cached.b.length === bases.length) {
-      S.WX = cached;
-      paintWx();
-      if (Date.now() - cached.t < 3 * 36e5) return;
-    }
-  } catch (e) {}
-
-  if (navigator.onLine === false) {
-    S.WXERR = true;
-    if (S.actions.refreshDayCard) S.actions.refreshDayCard();
-    return;
-  }
-
   const tzParam = encodeURIComponent(tzName);
   const q = (pts, el) =>
     `https://api.open-meteo.com/v1/forecast?latitude=${pts.map(p => p[0]).join(',')}&longitude=${pts.map(p => p[1]).join(',')}${el ? '&elevation=' + el.join(',') : ''}&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code&timezone=${tzParam}&forecast_days=16`;
@@ -314,15 +330,92 @@ export async function loadWx() {
     }
   };
 
+  let r;
   try {
-    let r;
-    try {
-      r = await om();
-    } catch (e) {
-      r = await met();
+    r = await om();
+  } catch (e) {
+    r = await met();
+  }
+  return { t: Date.now(), ...r };
+}
+
+async function loadBgTripWx(trip) {
+  if (!trip || !trip.id || _wxBgLoading.has(trip.id)) return;
+  const core = getTripCore(trip.id);
+  const bases = core && Array.isArray(core.B) ? core.B.map(b => b.ll) : [];
+  if (!bases.length) return;
+  const isEuro = trip.id === 'eurotour';
+  const wxKey = trip.wxKey || 'eurotour_wx3';
+  const wxFallback = trip.wxFallback || (isEuro ? 'alps_wx3' : null);
+
+  try {
+    const cached = JSON.parse(lsGet(wxKey, wxFallback) || 'null');
+    if (cached && Array.isArray(cached.b) && cached.b.length === bases.length) {
+      cached._tripId = trip.id;
+      _wxByTrip.set(trip.id, cached);
+      paintTripWx(trip, cached);
+      if (Date.now() - cached.t < 3 * 36e5) return;
     }
-    const wxObj = { t: Date.now(), ...r };
+  } catch (e) {}
+
+  if (navigator.onLine === false) return;
+  _wxBgLoading.add(trip.id);
+  try {
+    const wxObj = await fetchTripWx(trip, bases);
+    wxObj._tripId = trip.id;
     lsSet(wxKey, JSON.stringify(wxObj));
+    _wxByTrip.set(trip.id, wxObj);
+    paintTripWx(trip, wxObj);
+  } catch (e) {
+    // Silent background failure for secondary trip
+  } finally {
+    _wxBgLoading.delete(trip.id);
+  }
+}
+
+export async function loadWx() {
+  const trip = S.TRIP;
+  const seq = getTripSeq();
+  const isEuro = !trip || trip.id === 'eurotour';
+  const wxKey = (trip && trip.wxKey) || 'eurotour_wx3';
+  const wxFallback = (trip && trip.wxFallback) || (isEuro ? 'alps_wx3' : null);
+  const bases = D.B.map(b => b.ll);
+
+  S.WX = (trip && _wxByTrip.get(trip.id)) || null;
+  S.WXERR = false;
+
+  // Hydrate secondary trips in unified overview rail in parallel
+  if (Array.isArray(S.TRIPS)) {
+    for (let i = 0; i < S.TRIPS.length; i++) {
+      const other = S.TRIPS[i];
+      if (other && (!trip || other.id !== trip.id)) loadBgTripWx(other);
+    }
+  }
+
+  if (!bases.length) return;
+
+  try {
+    const cached = JSON.parse(lsGet(wxKey, wxFallback) || 'null');
+    if (cached && Array.isArray(cached.b) && cached.b.length === bases.length) {
+      if (trip) cached._tripId = trip.id;
+      S.WX = cached;
+      if (trip) _wxByTrip.set(trip.id, cached);
+      paintWx();
+      if (Date.now() - cached.t < 3 * 36e5) return;
+    }
+  } catch (e) {}
+
+  if (navigator.onLine === false) {
+    S.WXERR = true;
+    if (S.actions.refreshDayCard) S.actions.refreshDayCard();
+    return;
+  }
+
+  try {
+    const wxObj = await fetchTripWx(trip, bases);
+    if (trip) wxObj._tripId = trip.id;
+    lsSet(wxKey, JSON.stringify(wxObj));
+    if (trip) _wxByTrip.set(trip.id, wxObj);
     if (seq !== getTripSeq()) return;
     S.WXERR = false;
     S.WX = wxObj;

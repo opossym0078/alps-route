@@ -80,6 +80,11 @@ let _bgRouteGrp = null;
 let _bgRouteLines = null;
 let _bgRouteColor = null;
 
+// Active tile layer & single-flight 2-stage inter-trip zoom state
+let _tileLayer = null;
+let _tripFlightSeq = 0;
+let _tripFlightCleanup = null;
+
 // Lazy offline vector basemap state
 let _baseGrp = null;
 let _baseLayers = null;
@@ -168,7 +173,7 @@ function patchLeaflet() {
       clearTimeout(this._zoomEndTimer);
       this._zoomEndTimer = setTimeout(
         L.Util.bind(this._onZoomTransitionEnd, this),
-        RM() ? 40 : 420
+        RM() ? 40 : (this._zoomDurMs || 420)
       );
     }
   };
@@ -179,7 +184,23 @@ function patchLeaflet() {
   };
 }
 
+export function cancelTripFlight() {
+  _tripFlightSeq++;
+  if (_tripFlightCleanup) {
+    const fn = _tripFlightCleanup;
+    _tripFlightCleanup = null;
+    fn();
+  }
+  const map = S.map;
+  if (map) {
+    map._zoomDurMs = 0;
+    const c = map.getContainer && map.getContainer();
+    if (c) c.classList.remove('trip-zoom-anim');
+  }
+}
+
 function stopMapAnim(map) {
+  cancelTripFlight();
   if (!map) return;
   map.stop();
   if (map._animatingZoom && typeof map._onZoomTransitionEnd === 'function') {
@@ -225,6 +246,7 @@ export function resetMapForTrip() {
   _scrubState = null;
   clearRouteHighlightState();
   cancelRouteAnim();
+  cancelTripFlight();
   stopMapAnim(S.map);
   cancelDeclutter();
   hidePop();
@@ -807,38 +829,47 @@ function matchScheduleLegTi(dayKey, legText) {
   return bestScore >= 4.5 ? bestTi : null;
 }
 
-function panToScheduleMarkers(matched) {
+function panToScheduleTargets(matched, legTi) {
   const map = S.map;
-  if (!map || !matched.length) return;
+  if (!map || !WIDE()) return;
   const pts = [];
+  if (Array.isArray(legTi) && legTi.length >= 2 && _activeRouteCtx && _activeRouteCtx.plan && _activeRouteCtx.plan.steps) {
+    const sa = Math.min(legTi[0], legTi[1]);
+    const sb = Math.max(legTi[0], legTi[1]);
+    const steps = _activeRouteCtx.plan.steps;
+    for (let i = 0; i < steps.length; i++) {
+      const s = steps[i];
+      if (s.stepIdx < sa || s.stepIdx > sb || !Array.isArray(s.raw)) continue;
+      for (let k = s.lo; k <= s.hi && k < s.raw.length; k++) {
+        pts.push(s.raw[k]);
+      }
+    }
+  }
   for (let i = 0; i < matched.length; i++) {
     const ll = matched[i].getLatLng && matched[i].getLatLng();
     if (ll) pts.push([ll.lat, ll.lng]);
   }
   if (!pts.length) return;
 
-  layout();
-  const wide = WIDE();
-  stopMapAnim(map);
-  if (pts.length === 1) {
-    if (!_mcRect) _mcRect = map.getContainer().getBoundingClientRect();
-    const z = Math.max(map.getZoom(), 13);
-    const cx = wide ? (S.SW + innerWidth) / 2 : innerWidth / 2;
-    const cy = wide ? (S.topH + innerHeight) / 2 : S.topH + (innerHeight - S.topH) * 0.28;
-    const p = map
-      .project(pts[0], z)
-      .subtract([cx - _mcRect.left - _mcRect.width / 2, cy - _mcRect.top - _mcRect.height / 2]);
-    map.setView(map.unproject(p, z), z, { animate: !RM(), duration: ANIM_DUR });
-    return;
+  let bb = L.latLngBounds(pts);
+  if (!bb.isValid()) return;
+  const sw = bb.getSouthWest();
+  const ne = bb.getNorthEast();
+  const diagKm = hv([sw.lat, sw.lng], [ne.lat, ne.lng]);
+  if (pts.length === 1 || diagKm < 0.2) {
+    const c = bb.getCenter();
+    const dLat = 0.0035;
+    const dLng = 0.0035 / Math.max(0.25, Math.cos((c.lat * Math.PI) / 180));
+    bb = L.latLngBounds([c.lat - dLat, c.lng - dLng], [c.lat + dLat, c.lng + dLng]);
   }
 
-  const bb = L.latLngBounds(pts);
-  if (!bb.isValid()) return;
+  layout();
   const o = {
-    paddingTopLeft: [(wide ? 44 : 36) + S.SW, S.topH + 40],
-    paddingBottomRight: [40, wide ? 40 : Math.round(innerHeight * 0.48)],
+    paddingTopLeft: [(S.SW || 400) + 40, (S.topH || 90) + 32],
+    paddingBottomRight: [40, 40],
     maxZoom: 15
   };
+  stopMapAnim(map);
   if (RM()) map.fitBounds(bb, { ...o, animate: false });
   else map.fitBounds(bb, { ...o, animate: true, duration: ANIM_DUR });
 }
@@ -1011,8 +1042,8 @@ export function highlightScheduleTargets(dayKey, opts = {}) {
   _schState = { sig, key: dayKey || null, origZ, touchedEls, forcedTips, routeHl };
   schedDeclutter(0);
 
-  if (wantPan && matched.length) {
-    panToScheduleMarkers(matched);
+  if (wantPan && WIDE() && (matched.length || legTi)) {
+    panToScheduleTargets(matched, legTi);
   }
 }
 
@@ -1500,6 +1531,7 @@ export function initMap() {
       errorTileUrl: 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=='
     });
     tl = curTl;
+    _tileLayer = curTl;
     curTl
       .on('tileload', e => {
         if (tl !== curTl) return;
@@ -1595,6 +1627,7 @@ export function initMap() {
     schedDeclutter(40);
   });
   map.on('move zoom', schedPlacePop);
+  map.on('dragstart', cancelTripFlight);
   map.on('click', closePop);
   zIco();
 
@@ -1710,12 +1743,174 @@ export function fly(bb, mz, anim) {
     _pendingPrev = { c: cz.center, z: cz.zoom };
     return;
   }
+  cancelTripFlight();
   stopMapAnim(map);
   if (!anim || RM()) {
     map.fitBounds(bb, { ...o, animate: false });
     return;
   }
   map.fitBounds(bb, { ...o, animate: true, duration: ANIM_DUR });
+}
+
+export function flyTrip(bb, mz, anim = true) {
+  const map = S.map;
+  if (!map || !bb || !bb.isValid()) return;
+  if (!_suppressFlyForPop && _activeRouteCtx && _activeRouteCtx.key) {
+    _viewBoundsByKey.set(_activeRouteCtx.key, {
+      bb: L.latLngBounds(bb.getSouthWest(), bb.getNorthEast()),
+      mz
+    });
+  }
+  layout();
+  const maxZ = mz || 14;
+  const o = {
+    paddingTopLeft: [(S.SW ? 28 : 44) + S.SW, S.topH + 30],
+    paddingBottomRight: [28, S.cardsH + 20],
+    maxZoom: maxZ
+  };
+  if (_suppressFlyForPop) {
+    const cz =
+      typeof map._getBoundsCenterZoom === 'function'
+        ? map._getBoundsCenterZoom(bb, o)
+        : { center: bb.getCenter(), zoom: Math.min(maxZ, map.getBoundsZoom(bb, false)) };
+    _pendingPrev = { c: cz.center, z: cz.zoom };
+    return;
+  }
+
+  cancelTripFlight();
+  stopMapAnim(map);
+
+  if (!anim || RM()) {
+    map.fitBounds(bb, { ...o, animate: false });
+    return;
+  }
+
+  const cz =
+    typeof map._getBoundsCenterZoom === 'function'
+      ? map._getBoundsCenterZoom(bb, o)
+      : { center: bb.getCenter(), zoom: Math.min(maxZ, map.getBoundsZoom(bb, false)) };
+  const dstCenter = L.latLng(cz.center);
+  const dstZoom = Math.min(maxZ, cz.zoom);
+  const curCenter = map.getCenter();
+  const curZoom = map.getZoom();
+
+  const distKm = hv([curCenter.lat, curCenter.lng], [dstCenter.lat, dstCenter.lng]);
+  const dz = Math.abs(dstZoom - curZoom);
+  if (distKm < 250 && dz < 3) {
+    map.fitBounds(bb, { ...o, animate: true, duration: ANIM_DUR });
+    return;
+  }
+
+  const lerpLL = (a, b, t) => L.latLng(a.lat + (b.lat - a.lat) * t, a.lng + (b.lng - a.lng) * t);
+  let bridgeZ;
+  let bridgeCenter;
+  if (curZoom - dstZoom >= 2.5) {
+    bridgeZ = Math.max(7.0, Math.min(8.5, Math.round(((curZoom + dstZoom) / 2) * 2) / 2));
+    bridgeCenter = lerpLL(curCenter, dstCenter, 0.28);
+  } else if (dstZoom - curZoom >= 2.5) {
+    bridgeZ = Math.max(7.0, Math.min(8.5, Math.round(((curZoom + dstZoom) / 2) * 2) / 2));
+    bridgeCenter = lerpLL(curCenter, dstCenter, 0.85);
+  } else {
+    const rawZ = map.getBoundsZoom(L.latLngBounds([curCenter, dstCenter]), false);
+    bridgeZ = Math.max(5, Math.min(6.5, Math.round(rawZ * 2) / 2));
+    bridgeCenter = lerpLL(curCenter, dstCenter, 0.5);
+  }
+
+  const seq = ++_tripFlightSeq;
+  const container = map.getContainer && map.getContainer();
+  if (container) container.classList.add('trip-zoom-anim');
+
+  let stage1Ev = null;
+  let stage1Fn = null;
+  let stage1Timer = null;
+  let tileTl = null;
+  let tileFn = null;
+  let tileTimer = null;
+  let tileRaf = 0;
+  let stage2Ev = null;
+  let stage2Fn = null;
+  let stage2Timer = null;
+
+  const clearStage1 = () => {
+    if (stage1Ev && stage1Fn) map.off(stage1Ev, stage1Fn);
+    stage1Ev = null;
+    stage1Fn = null;
+    clearTimeout(stage1Timer);
+    stage1Timer = null;
+  };
+  const clearTileWait = () => {
+    if (tileTl && tileFn) tileTl.off('load', tileFn);
+    tileTl = null;
+    tileFn = null;
+    clearTimeout(tileTimer);
+    tileTimer = null;
+    if (tileRaf) {
+      cancelAnimationFrame(tileRaf);
+      tileRaf = 0;
+    }
+  };
+  const clearStage2 = () => {
+    if (stage2Ev && stage2Fn) map.off(stage2Ev, stage2Fn);
+    stage2Ev = null;
+    stage2Fn = null;
+    clearTimeout(stage2Timer);
+    stage2Timer = null;
+  };
+
+  _tripFlightCleanup = () => {
+    clearStage1();
+    clearTileWait();
+    clearStage2();
+  };
+
+  const finishFlight = () => {
+    clearStage2();
+    if (seq !== _tripFlightSeq) return;
+    _tripFlightCleanup = null;
+    map._zoomDurMs = 0;
+    if (container) container.classList.remove('trip-zoom-anim');
+    schedDeclutter(40);
+  };
+
+  const startStage2 = () => {
+    clearTileWait();
+    if (seq !== _tripFlightSeq) return;
+    stage2Ev = Math.abs(dstZoom - map.getZoom()) > 1e-4 ? 'zoomend' : 'moveend';
+    stage2Fn = () => finishFlight();
+    map.once(stage2Ev, stage2Fn);
+    stage2Timer = setTimeout(finishFlight, 780);
+    map._zoomDurMs = 620;
+    map.fitBounds(bb, { ...o, animate: true, duration: 0.52 });
+  };
+
+  const onStage1Done = () => {
+    clearStage1();
+    if (seq !== _tripFlightSeq) return;
+    queueMicrotask(() => {
+      if (seq !== _tripFlightSeq) return;
+      const tl = _tileLayer;
+      if (tl && typeof tl.isLoading === 'function' && !tl.isLoading()) {
+        tileRaf = requestAnimationFrame(() => {
+          tileRaf = 0;
+          startStage2();
+        });
+        return;
+      }
+      if (tl && typeof tl.once === 'function') {
+        tileTl = tl;
+        tileFn = () => startStage2();
+        tl.once('load', tileFn);
+      }
+      tileTimer = setTimeout(startStage2, 140);
+    });
+  };
+
+  stage1Ev = Math.abs(bridgeZ - curZoom) > 1e-4 ? 'zoomend' : 'moveend';
+  stage1Fn = () => onStage1Done();
+  map.once(stage1Ev, stage1Fn);
+  stage1Timer = setTimeout(onStage1Done, 720);
+  map._zoomDurMs = 560;
+  map.setView(bridgeCenter, bridgeZ, { animate: true, duration: 0.52 });
 }
 
 // Viewpoints layer
@@ -2559,7 +2754,14 @@ function walkElevSpanM(w, wi, dayKey, segsLen) {
 
 function formatWalkPillLabel(w, wi, dayKey, segsLen) {
   if (!w) return '';
-  if (w.kind === 'xfer') return String(w.t || '');
+  const stripWalkWord = s => String(s || '').replace(/\s+пешком(?=$|\s|[.,·()–-])/gi, '').trim();
+  if (w.kind === 'xfer') {
+    let s = stripWalkWord(w.t);
+    const mDistParen = s.match(/^(\d+\s*мин)\s*\((\d+(?:[.,]\d+)?\s*(?:м|км))\)$/i);
+    if (mDistParen) return `${mDistParen[2]} · ${mDistParen[1]}`;
+    s = s.replace(/\s*\(([^()]+)\)\s*$/, ' · $1');
+    return s.replace(/\s{2,}/g, ' ').trim();
+  }
 
   const rawParts = String(w.t || '')
     .split('·')
@@ -2593,7 +2795,7 @@ function formatWalkPillLabel(w, wi, dayKey, segsLen) {
   const dh = walkElevSpanM(w, wi, dayKey, segsLen);
   if (dh >= 50) parts.push(`↕${dh} м`);
 
-  return parts.join(' · ') || String(w.t || '');
+  return parts.join(' · ') || stripWalkWord(w.t);
 }
 
 // Single-day map renderer (all steady-state routes on L.Canvas + continuous base-to-base Canvas animation)
@@ -3261,13 +3463,22 @@ function popBtn({ href, ic, label, primary = false, title = '', aria = '' }) {
   return `<a class="${cls}" href="${escAttr(href)}" target="_blank" rel="noopener"${tAttr}${aAttr}>${svgI(ic, '')}${escH(label)}</a>`;
 }
 
+const POP_CHEV_DOWN =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+
 function buildPopHtml({ icon, title, sub = '', desc = '', rawDesc = false, rows = [], acts = [] }) {
   const rowsHtml = rows.filter(Boolean).join('');
   const actsHtml = acts.filter(Boolean).join('');
   const subHtml = sub ? `<div class="pop-sub">${escH(sub)}</div>` : '';
   const descStr = String(desc || '').trim();
   const descHtml = descStr ? `<p class="pop-desc">${rawDesc ? descStr : escH(descStr)}</p>` : '';
-  return `<div class="pop-in"><div class="pop-hd"><div class="pic">${svgI(icon || 'pin', '')}</div><div class="pop-ttl"><h3>${escH(title)}</h3>${subHtml}</div><button class="px" type="button" aria-label="Закрыть">${svgI('x', '')}</button></div>${descHtml}${rowsHtml ? `<div class="pop-rows">${rowsHtml}</div>` : ''}${actsHtml ? `<div class="pop-acts">${actsHtml}</div>` : ''}</div>`;
+  let moreHtml = '';
+  if (rowsHtml) {
+    const mRv = rowsHtml.match(/<span class="pop-rv">([^<]+)<\/span>/);
+    const previewHtml = mRv && mRv[1] ? `<span class="pop-more-v">${mRv[1]}</span>` : '';
+    moreHtml = `<div class="pop-more"><button class="pop-more-btn" type="button" aria-expanded="false"><span class="pop-more-l">Подробнее</span>${previewHtml}<span class="pop-more-ch">${POP_CHEV_DOWN}</span></button><div class="pop-more-body" hidden><div class="pop-rows">${rowsHtml}</div></div></div>`;
+  }
+  return `<div class="pop-in"><div class="pop-hd"><div class="pic">${svgI(icon || 'pin', '')}</div><div class="pop-ttl"><h3>${escH(title)}</h3>${subHtml}</div><button class="px" type="button" aria-label="Закрыть">${svgI('x', '')}</button></div>${descHtml}${moreHtml}${actsHtml ? `<div class="pop-acts">${actsHtml}</div>` : ''}</div>`;
 }
 
 function buildTicketRow(name, legacyPr, hasPark, icon, tktObj = null) {
@@ -3765,6 +3976,21 @@ export async function showPop(bi, si) {
   if (!wasOpen) pop.classList.add('on');
   const closeBtn = pop.querySelector('.px, .x');
   if (closeBtn) closeBtn.onclick = closePop;
+  const moreBtn = pop.querySelector('.pop-more-btn');
+  if (moreBtn) {
+    moreBtn.onclick = e => {
+      e.stopPropagation();
+      const body = pop.querySelector('.pop-more-body');
+      if (!body) return;
+      const next = moreBtn.getAttribute('aria-expanded') !== 'true';
+      moreBtn.setAttribute('aria-expanded', next ? 'true' : 'false');
+      body.hidden = !next;
+      const lbl = moreBtn.querySelector('.pop-more-l');
+      if (lbl) lbl.textContent = next ? 'Свернуть' : 'Подробнее';
+      refreshPopMetrics();
+      if (WIDE()) placePop();
+    };
+  }
 
   const W = innerWidth;
   const H = innerHeight;

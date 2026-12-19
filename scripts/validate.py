@@ -62,7 +62,6 @@ ASSET_DIRS = ("css", "js", "data", "vendor", "fonts")
 REQUIRED_DOM_IDS = {
     "map",
     "top",
-    "guideBtn",
     "vpBtn",
     "themeBtn",
     "todayBtn",
@@ -3210,13 +3209,13 @@ def validate_section_e(v: Validator) -> None:
     if idx_path.is_file():
         idx_txt = idx_path.read_text(encoding="utf-8")
         v.check(
-            'id="tripBtn"' in idx_txt and 'id="tripMenu"' in idx_txt,
-            "E[v25]: index.html must define #tripBtn and #tripMenu dropdown switcher",
+            '<span class="ht">' in idx_txt and "trip-chv" not in idx_txt,
+            "E[v39]: index.html must use plain <span class=\"ht\"> header without trip chevron",
         )
-        for dead_id in ("tripPrev", "tripNext", "tripDots"):
+        for dead_id in ("tripPrev", "tripNext", "tripDots", "tripBtn", "tripMenu", "tripPeekL", "tripPeekR"):
             v.check(
                 dead_id not in idx_txt,
-                f"E[v25]: index.html must not contain removed #{dead_id}",
+                f"E[v39]: index.html must not contain removed #{dead_id}",
             )
         v.check(
             "EuroTour" in idx_txt,

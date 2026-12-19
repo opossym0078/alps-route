@@ -75,7 +75,7 @@ function stopScheduleSync() {
 }
 
 function activateScheduleRow(srEl, pan = false) {
-  if (!srEl) return;
+  if (!WIDE() || !srEl) return;
   if (_schActiveEl === srEl && !pan) return;
   if (_schActiveEl && _schActiveEl !== srEl) _schActiveEl.classList.remove('sr-act');
   _schActiveEl = srEl;
@@ -112,12 +112,23 @@ function pickScrollScheduleRow(sbd) {
 
 function initScheduleSyncForBody(sbd) {
   stopScheduleSync();
-  if (!sbd || S.SGUIDE || S.stab !== 'days') return;
+  if (!WIDE() || !sbd || S.SGUIDE || S.stab !== 'days') return;
   _schRows = [...sbd.querySelectorAll('.sd[data-d] .sr.sr-i')];
   if (!_schRows.length) return;
   const nowEl = _schRows.find(el => el.classList.contains('nw'));
   const target = nowEl || pickScrollScheduleRow(sbd);
   if (target) activateScheduleRow(target, false);
+}
+
+export function syncScheduleMode() {
+  const sheet = $('#sheet');
+  const sbd = $('#sbody');
+  if (!WIDE()) {
+    stopScheduleSync();
+    if (sbd) sbd.querySelectorAll('.sr-act').forEach(el => el.classList.remove('sr-act'));
+  } else if (sheet && sheet.classList.contains('on') && !S.SGUIDE && S.stab === 'days' && sbd) {
+    initScheduleSyncForBody(sbd);
+  }
 }
 
 export function resetSheetCache() {
@@ -491,7 +502,7 @@ function sDay(bi, d, { hideHead = false } = {}) {
   const hdHtml = hideHead
     ? ''
     : `<div class="sdh"><div class="sdd"><b>${d.d.split('.')[0]}</b><small>${d.wd}</small></div><div class="sdt"><h4>${ttl}</h4><small>${sub}</small></div>${d.d === TODAY ? '<span class="tdy">сегодня</span>' : ''}</div>`;
-  return `<div class="sd${d.d === TODAY ? ' today' : ''}${hideHead ? ' no-hd' : ''}" data-d="${d.d}">${hdHtml}${am.length ? `<div class="tmr am">${svgI('srise', '')}<div><b>С утра</b>${am.map(t => `<span>${lnk(t)}</span>`).join('')}</div></div>` : ''}${dayWx(bi, d.d)}<div class="stl">${d.r.map((r, ri) => sRow(r, bi, ri === nowRow(d.d), d.d, ri)).join('')}</div>${d.n ? `<div class="sn"><b>Важно</b><span>${lnk(d.n)}</span></div>` : ''}${D.MVD.has(d.d) ? chkIn(b) : ''}${d.tm ? `<div class="tmr">${svgI('moon', '')}<div><b>На завтра</b>${d.tm.map(t => `<span>${lnk(t)}</span>`).join('')}</div></div>` : ''}</div>`;
+  return `<div class="sd${d.d === TODAY ? ' today' : ''}${hideHead ? ' no-hd' : ''}" data-d="${d.d}">${hdHtml}${am.length ? `<div class="tmr am">${svgI('srise', '')}<div><b>Утром</b>${am.map(t => `<span>${lnk(t)}</span>`).join('')}</div></div>` : ''}${dayWx(bi, d.d)}<div class="stl">${d.r.map((r, ri) => sRow(r, bi, ri === nowRow(d.d), d.d, ri)).join('')}</div>${d.n ? `<div class="sn"><b>Важно</b><span>${lnk(d.n)}</span></div>` : ''}${D.MVD.has(d.d) ? chkIn(b) : ''}${d.tm ? `<div class="tmr">${svgI('moon', '')}<div><b>На завтра</b>${d.tm.map(t => `<span>${lnk(t)}</span>`).join('')}</div></div>` : ''}</div>`;
 }
 
 const isFreeVal = p => {
@@ -767,7 +778,7 @@ export function renderGuide() {
     const st = chkState();
     const dn = D.CHECKLIST.filter(x => st[x[0]]).length;
     h =
-      `<div class="sd"><div class="ckbar"><span>Отмечайте выполненное (сохраняется на устройстве)</span><b>${dn} / ${D.CHECKLIST.length}</b></div>` +
+      `<div class="sd"><div class="ckbar"><span>Отмечайте выполненное</span><b>${dn} / ${D.CHECKLIST.length}</b></div>` +
       D.CHECKLIST.map(
         x =>
           `<label class="ckr${st[x[0]] ? ' ck-dn' : ''}" data-ck="${x[0]}"><input type="checkbox"${st[x[0]] ? ' checked' : ''}><span class="ckb">${svgI('ok', '')}</span><span class="ckt"><span class="ckp">${x[1]}</span><br>${lnk(x[2])}</span></label>`
@@ -1223,7 +1234,7 @@ export function initSheetEvents() {
         return;
       }
       const srEl = e.target.closest('.sr.sr-i, .chk[data-sp]');
-      if (srEl && !S.SGUIDE && S.stab === 'days') {
+      if (WIDE() && srEl && !S.SGUIDE && S.stab === 'days') {
         activateScheduleRow(srEl, true);
       }
     };
@@ -1231,10 +1242,10 @@ export function initSheetEvents() {
     sbd.addEventListener(
       'scroll',
       () => {
-        if (S.SGUIDE || S.stab !== 'days' || !_schRows.length || _schRaf) return;
+        if (!WIDE() || S.SGUIDE || S.stab !== 'days' || !_schRows.length || _schRaf) return;
         _schRaf = requestAnimationFrame(() => {
           _schRaf = 0;
-          if (S.SGUIDE || S.stab !== 'days' || !_schRows.length) return;
+          if (!WIDE() || S.SGUIDE || S.stab !== 'days' || !_schRows.length) return;
           const target = pickScrollScheduleRow(sbd);
           if (target) activateScheduleRow(target, false);
         });
@@ -1245,7 +1256,7 @@ export function initSheetEvents() {
     sbd.addEventListener(
       'pointermove',
       e => {
-        if (e.pointerType !== 'mouse' || S.SGUIDE || S.stab !== 'days' || !_schRows.length) return;
+        if (!WIDE() || e.pointerType !== 'mouse' || S.SGUIDE || S.stab !== 'days' || !_schRows.length) return;
         const srEl = e.target && e.target.closest ? e.target.closest('.sr.sr-i, .chk[data-sp]') : null;
         if (srEl && srEl !== _schActiveEl) activateScheduleRow(srEl, false);
       },
@@ -1255,7 +1266,7 @@ export function initSheetEvents() {
     sbd.addEventListener(
       'pointerleave',
       () => {
-        if (S.SGUIDE || S.stab !== 'days' || !_schRows.length) return;
+        if (!WIDE() || S.SGUIDE || S.stab !== 'days' || !_schRows.length) return;
         const target = pickScrollScheduleRow(sbd);
         if (target) activateScheduleRow(target, false);
       },

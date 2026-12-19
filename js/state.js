@@ -274,7 +274,7 @@ export const S = {
   LEG: false,
   LEGM: null,
   LEGD: false,
-  VP_ON: lsGet('eurotour_vp') !== '0',
+  VP_ON: lsGet('eurotour_vp') === '1',
   BT: [],
   TRIMS: [],
   CARD: [],

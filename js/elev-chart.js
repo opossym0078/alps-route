@@ -1760,7 +1760,7 @@ class ElevChart {
 
   updateZoomFooter(seg) {
     if (!seg) return;
-    const dist = seg.km > 0 ? `0 → ${fmtKm(seg.km)}` : `${fmtM(seg.h[0])} → ${fmtM(seg.h[seg.h.length - 1])} м`;
+    const dist = seg.km > 0 ? fmtKm(seg.km) : `${fmtM(seg.h[0])} → ${fmtM(seg.h[seg.h.length - 1])} м`;
     const upDn =
       seg.up >= 10 && seg.dn >= 10
         ? `↑${fmtM(seg.up)} ↓${fmtM(seg.dn)} м`

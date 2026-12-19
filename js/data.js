@@ -212,7 +212,7 @@ function applyCoreEntryToD(entry) {
   applyGuideToD(entry.guide);
 }
 
-export async function loadTripCore(trip, seq = _tripSeq) {
+async function fetchTripCoreEntry(trip) {
   const target = trip || S.TRIP || { id: 'eurotour', dataDir: './data', cc: 'fr' };
   const dir = String(target.dataDir || './data').replace(/\/+$/, '');
   const entry = getCacheEntry(target);
@@ -328,6 +328,31 @@ export async function loadTripCore(trip, seq = _tripSeq) {
     }
     await entry.corePromise;
   }
+  return entry;
+}
+
+export function getTripCore(tripId) {
+  const entry = tripId ? _tripCache.get(tripId) : null;
+  return (entry && entry.core) || null;
+}
+
+export function applyCachedTripCore(tripId) {
+  const entry = tripId ? _tripCache.get(tripId) : null;
+  if (!entry || !entry.core) return false;
+  _activeTripId = tripId;
+  _pendingTripId = tripId;
+  applyCoreEntryToD(entry);
+  return true;
+}
+
+export async function preloadAllTripCores(trips = S.TRIPS) {
+  const list = Array.isArray(trips) && trips.length ? trips : _tripsList || [];
+  await Promise.all(list.map(t => fetchTripCoreEntry(t).catch(() => null)));
+}
+
+export async function loadTripCore(trip, seq = _tripSeq) {
+  const target = trip || S.TRIP || { id: 'eurotour', dataDir: './data', cc: 'fr' };
+  const entry = await fetchTripCoreEntry(target);
 
   if (seq !== _tripSeq) return D;
   _activeTripId = target.id;
